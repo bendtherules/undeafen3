@@ -1,18 +1,8 @@
 # undeafen3
 
-A single-file C++17 streaming runtime for the stock FP32 **DeepFilterNet3** speech
-enhancement model.
-
-`undeafen3` reads raw 48 kHz mono 16-bit PCM on stdin and writes enhanced audio
-in the same format on stdout, in fixed-size blocks. It has no Python or ML
-runtime dependencies: the only external pieces are a C++17 compiler, the
-exported DeepFilterNet3 weight file, and `ffmpeg` for the convenience wrapper
-and batch mode.
-
-`undeafen3` is a very fast CPU implementation: in our measurements it runs at
-hundreds of times realtime for one file and well over a thousand times realtime
-for eight files at once, while using a fraction of the memory of the common
-runtimes (see [Performance](#performance) below).
+A **very fast** standalone C++17 streaming runtime for the stock FP32
+**DeepFilterNet3** speech enhancement model. CPU-only, with no Python or ML
+runtime dependencies.
 
 ## Performance
 
@@ -64,7 +54,18 @@ CPUs pick 4 hardware threads that share an L3 (one CCD/CCX) for single-file
 mode, and all physical cores (no SMT siblings) for factory mode. All thread
 counts produce byte-identical output, so `--threads 1` is a valid fallback.
 
-## Features
+## Overview
+
+`undeafen3` is a very fast CPU implementation of DeepFilterNet3: in our
+measurements it runs at hundreds of times realtime for one file and well over a
+thousand times realtime for eight files at once, while using a fraction of the
+memory of the common runtimes (see [Performance](#performance) above).
+
+`undeafen3` reads raw 48 kHz mono 16-bit PCM on stdin and writes enhanced audio
+in the same format on stdout, in fixed-size blocks. It has no Python or ML
+runtime dependencies: the only external pieces are a C++17 compiler, the
+exported DeepFilterNet3 weight file, and `ffmpeg` for the convenience wrapper
+and batch mode.
 
 - Engine: single translation unit (`src/undeafen3.cpp`) plus the header-only
   pocketfft FFT (`third_party/pocketfft/`).
