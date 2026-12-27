@@ -16,26 +16,133 @@ output; the official CLI on the Ryzen machine is the reference (`-`).
 
 ### AMD Ryzen 9 9950X (16 cores)
 
-| Engine | | 8 files at once | | 1 file (2 h) | | Same as official |
-|---|---|---:|---:|---:|---:|:---:|
-| | | Speed | RAM | Speed | RAM | |
-| Official CLI — Rust, tract (baseline) | `CPU` | 151.7x | 16.3 GB | 44.3x | 2.68 GB | - |
-| Official CLI — tract 0.23 | `CPU` | 183.9x | 16.4 GB | 61.9x | 2.69 GB | yes |
-| deep-filter-rt — Rust crate | `CPU` | 209.4x | 1.43 GB | 66.5x | 177 MB | no |
-| ONNX Runtime — blocked graphs | `CPU` | 509.3x | 2.38 GB | 123.5x | 297 MB | yes |
-| **undeafen3** | `CPU` | **936.5x** | **1.20 GB** | **413.9x** | **188 MB** | **yes** |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" align="left">Engine</th>
+      <th colspan="2" align="center">8 files at once</th>
+      <th colspan="2" align="center">1 file (2 h)</th>
+      <th rowspan="2" align="center">Same as official</th>
+    </tr>
+    <tr>
+      <th align="right">Speed</th>
+      <th align="right">RAM</th>
+      <th align="right">Speed</th>
+      <th align="right">RAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><code>CPU</code> Official CLI<br><small>Rust, tract · baseline</small></td>
+      <td align="right">151.7×</td>
+      <td align="right">16.3 GB</td>
+      <td align="right">44.3×</td>
+      <td align="right">2.68 GB</td>
+      <td align="center">—</td>
+    </tr>
+    <tr>
+      <td align="left"><code>CPU</code> Official CLI<br><small>tract 0.23</small></td>
+      <td align="right">183.9×</td>
+      <td align="right">16.4 GB</td>
+      <td align="right">61.9×</td>
+      <td align="right">2.69 GB</td>
+      <td align="center">yes</td>
+    </tr>
+    <tr>
+      <td align="left"><code>CPU</code> deep-filter-rt<br><small>Rust crate</small></td>
+      <td align="right">209.4×</td>
+      <td align="right">1.43 GB</td>
+      <td align="right">66.5×</td>
+      <td align="right">177 MB</td>
+      <td align="center">no</td>
+    </tr>
+    <tr>
+      <td align="left"><code>CPU</code> ONNX Runtime<br><small>blocked graphs</small></td>
+      <td align="right">509.3×</td>
+      <td align="right">2.38 GB</td>
+      <td align="right">123.5×</td>
+      <td align="right">297 MB</td>
+      <td align="center">yes</td>
+    </tr>
+    <tr>
+      <td align="left"><code>CPU</code> <strong>undeafen3</strong></td>
+      <td align="right"><strong>936.5×</strong></td>
+      <td align="right"><strong>1.20 GB</strong></td>
+      <td align="right"><strong>413.9×</strong></td>
+      <td align="right"><strong>188 MB</strong></td>
+      <td align="center"><strong>yes</strong></td>
+    </tr>
+  </tbody>
+</table>
 
 ### Apple M4 Max (14 cores)
 
-| Engine | | 8 files at once | | 1 file (2 h) | | Same as official |
-|---|---|---:|---:|---:|---:|:---:|
-| | | Speed | RAM | Speed | RAM | |
-| Official PyTorch — MPS, 30 s chunks (baseline) | `GPU` | 231.4x | 6.68 GB | 82.4x | 1.06 GB | no |
-| DeepFilterNet-mlx — Hybrid, 60 s chunks | `GPU` | 554.6x | 1.97 GB | 146.9x | 331 MB | no |
-| DeepFilterNet-mlx — MLX, 60 s chunks | `GPU` | 539.1x | 1.82 GB | 145.5x | 332 MB | no |
-| mlx-audio — 60 s chunks | `GPU` | 143.5x | 7.27 GB | 52.8x | 1.17 GB | no |
-| speech-swift — MLX | `GPU` | 188.1x | 18.3 GB | 53.3x | 4.49 GB | no |
-| **undeafen3** | `CPU` | **1177.0x** | **727 MB** | **559.4x** | **135 MB** | **yes** |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" align="left">Engine</th>
+      <th colspan="2" align="center">8 files at once</th>
+      <th colspan="2" align="center">1 file (2 h)</th>
+      <th rowspan="2" align="center">Same as official</th>
+    </tr>
+    <tr>
+      <th align="right">Speed</th>
+      <th align="right">RAM</th>
+      <th align="right">Speed</th>
+      <th align="right">RAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><code>GPU</code> Official PyTorch<br><small>MPS, 30 s chunks · baseline</small></td>
+      <td align="right">231.4×</td>
+      <td align="right">6.68 GB</td>
+      <td align="right">82.4×</td>
+      <td align="right">1.06 GB</td>
+      <td align="center">no</td>
+    </tr>
+    <tr>
+      <td align="left"><code>GPU</code> DeepFilterNet-mlx<br><small>Hybrid, 60 s chunks</small></td>
+      <td align="right">554.6×</td>
+      <td align="right">1.97 GB</td>
+      <td align="right">146.9×</td>
+      <td align="right">331 MB</td>
+      <td align="center">no</td>
+    </tr>
+    <tr>
+      <td align="left"><code>GPU</code> DeepFilterNet-mlx<br><small>MLX, 60 s chunks</small></td>
+      <td align="right">539.1×</td>
+      <td align="right">1.82 GB</td>
+      <td align="right">145.5×</td>
+      <td align="right">332 MB</td>
+      <td align="center">no</td>
+    </tr>
+    <tr>
+      <td align="left"><code>GPU</code> mlx-audio<br><small>60 s chunks</small></td>
+      <td align="right">143.5×</td>
+      <td align="right">7.27 GB</td>
+      <td align="right">52.8×</td>
+      <td align="right">1.17 GB</td>
+      <td align="center">no</td>
+    </tr>
+    <tr>
+      <td align="left"><code>GPU</code> speech-swift<br><small>MLX</small></td>
+      <td align="right">188.1×</td>
+      <td align="right">18.3 GB</td>
+      <td align="right">53.3×</td>
+      <td align="right">4.49 GB</td>
+      <td align="center">no</td>
+    </tr>
+    <tr>
+      <td align="left"><code>CPU</code> <strong>undeafen3</strong></td>
+      <td align="right"><strong>1177.0×</strong></td>
+      <td align="right"><strong>727 MB</strong></td>
+      <td align="right"><strong>559.4×</strong></td>
+      <td align="right"><strong>135 MB</strong></td>
+      <td align="center"><strong>yes</strong></td>
+    </tr>
+  </tbody>
+</table>
 
 `CPU` / `GPU` marks the hardware an engine runs on; `GPU` includes engines
 that use the GPU together with the CPU (DeepFilterNet-mlx Hybrid). `undeafen3`
