@@ -1,0 +1,20 @@
+# Build outputs
+/build/
+*.o
+
+# Weight files (exported by scripts/export_weights.py; not part of the repo)
+/weights/
+*.bin
+
+# Local scratch
+*.flac
+*.wav
+*.s16
+*.raw
+*.tmp
+*.log
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
