@@ -16,8 +16,69 @@ and batch mode.
 - Modes: raw stdin/stdout, a one-file `ffmpeg` wrapper (any input format ->
   FLAC or WAV), and a multi-file factory mode that loads and shares the weights
   once across worker threads.
-- Threads: `--threads 1`, `2` or `3`; all three produce byte-identical output.
+- Defaults: single file uses the 3-thread pipeline (`--threads 3`); factory
+  mode uses 8 streams x 2 threads (`--streams 8 --threads 2`). Both are the
+  fastest measured configurations and can be overridden on the command line.
 - Platform support: Linux x86-64 and macOS arm64 builds are described below.
+
+## Performance
+
+Measured on the stock FP32 weights. **Speed** is audio duration divided by wall
+time (x realtime), end to end including decode and FLAC encode. **RAM** is the
+peak resident memory of the whole process tree, including `ffmpeg`. The test
+set is 8 speech recordings (1-2 hours each, 12.0 h total), 48 kHz mono in and
+24 kHz FLAC out, attenuation limit 100 dB. **Same as official** means identical
+output length and >= 0.99999 correlation with the official Rust CLI's streaming
+output; the official CLI on the Ryzen machine is the reference (`-`).
+
+### AMD Ryzen 9 9950X (16 cores)
+
+| Engine | | 8 files at once | | 1 file (2 h) | | Same as official |
+|---|---|---:|---:|---:|---:|:---:|
+| | | Speed | RAM | Speed | RAM | |
+| Official CLI — Rust, tract (baseline) | `CPU` | 151.7x | 16.3 GB | 44.3x | 2.68 GB | - |
+| Official CLI — tract 0.23 | `CPU` | 183.9x | 16.4 GB | 61.9x | 2.69 GB | yes |
+| deep-filter-rt — Rust crate | `CPU` | 209.4x | 1.43 GB | 66.5x | 177 MB | no |
+| ONNX Runtime — blocked graphs | `CPU` | 509.3x | 2.38 GB | 123.5x | 297 MB | yes |
+| **undeafen3** | `CPU` | **936.5x** | **1.20 GB** | **413.9x** | **188 MB** | **yes** |
+
+### Apple M4 Max (14 cores)
+
+| Engine | | 8 files at once | | 1 file (2 h) | | Same as official |
+|---|---|---:|---:|---:|---:|:---:|
+| | | Speed | RAM | Speed | RAM | |
+| Official PyTorch — MPS, 30 s chunks (baseline) | `GPU` | 231.4x | 6.68 GB | 82.4x | 1.06 GB | no |
+| DeepFilterNet-mlx — Hybrid, 60 s chunks | `GPU` | 554.6x | 1.97 GB | 146.9x | 331 MB | no |
+| DeepFilterNet-mlx — MLX, 60 s chunks | `GPU` | 539.1x | 1.82 GB | 145.5x | 332 MB | no |
+| mlx-audio — 60 s chunks | `GPU` | 143.5x | 7.27 GB | 52.8x | 1.17 GB | no |
+| speech-swift — MLX | `GPU` | 188.1x | 18.3 GB | 53.3x | 4.49 GB | no |
+| **undeafen3** | `CPU` | **1177.0x** | **727 MB** | **559.4x** | **135 MB** | **yes** |
+
+`CPU` / `GPU` marks the hardware an engine runs on; `GPU` includes engines
+that use the GPU together with the CPU (DeepFilterNet-mlx Hybrid). `undeafen3`
+itself always runs on the CPU; on macOS it uses Accelerate's matrix routines
+in the CPU cluster (AMX), never Metal.
+
+### Best settings (now the defaults)
+
+| Workload | Settings | Linux x86-64 (Ryzen 9950X) | macOS arm64 (M4 Max) |
+|---|---|---|---|
+| One file | single-file mode defaults: `--threads 3 --block 64` | restrict the engine to 4 CPUs on one CCD/CCX, e.g. `taskset -c 2,3,4,5` (`ENGINE_CPUS=2,3,4,5`); 413.9x | no pinning; 559.4x |
+| Many files | factory mode defaults: `--streams 8 --threads 2 --block 64` | restrict to physical cores without SMT, e.g. `taskset -c 0-15`; 936.5x | no pinning; 1177.0x |
+
+Pinning is a performance hint only; the same CPUs are not required. On other
+CPUs pick 4 hardware threads that share an L3 (one CCD/CCX) for single-file
+mode, and all physical cores (no SMT siblings) for factory mode. All thread
+counts produce byte-identical output, so `--threads 1` is a valid fallback.
+
+## Install from a release
+
+Prebuilt binaries are attached to [GitHub
+Releases](https://github.com/bendtherules/undeafen3/releases) (Linux x86-64,
+macOS arm64), together with SHA-256 checksums. Extract the archive and put
+`undeafen3` on your `PATH`, or pass it with `--bin`. Prebuilt binaries are not
+committed to the repository; the exported weight file is not bundled and is
+built with `scripts/export_weights.py` (see below).
 
 ## Model and weights
 
@@ -71,8 +132,10 @@ automatically:
   -framework Accelerate` (batched GEMMs and GRU GEMVs use Accelerate/AMX)
 
 The native CPU flag means the binary is tuned for the machine it is built on.
-To build with a different compiler, run `make CXX=...`; to override the CPU
-flag, pass `ARCH_FLAGS=...`. Set `CXXFLAGS` to replace the optimization flags
+For a binary that runs on a wider range of CPUs, override the architecture
+flags, e.g. `make ARCH_FLAGS=-march=x86-64-v3` (Linux, AVX2 or newer) or
+`make ARCH_FLAGS=-mcpu=apple-m1` (macOS arm64). To build with a different
+compiler, run `make CXX=...`; set `CXXFLAGS` to replace the optimization flags
 entirely.
 
 Equivalent manual compile commands:
@@ -95,36 +158,49 @@ clang++ -O3 -mcpu=native -std=c++17 -fno-math-errno -fno-trapping-math \
 ### One-file wrapper: `scripts/undeafen3.sh`
 
 ```bash
-scripts/undeafen3.sh noisy.m4a clean.flac --threads 2
-scripts/undeafen3.sh --out-rate 48000 --atten-db 12 noisy.wav clean.wav
+# defaults: --threads 3, --block 64, --atten-db 100, --out-rate 24000
+scripts/undeafen3.sh noisy.m4a clean.flac
+
+# resize, limit attenuation to 12 dB, override workers
+scripts/undeafen3.sh --out-rate 48000 --atten-db 12 --threads 1 noisy.wav clean.wav
+
+# Linux: pin the engine to 4 CPUs of one CCD (single-file best practice)
+ENGINE_CPUS=2,3,4,5 scripts/undeafen3.sh noisy.m4a clean.flac
 ```
 
 The wrapper decodes any `ffmpeg`-supported input to mono 48 kHz s16le, pipes it
 through the engine, and encodes FLAC (`.flac`) or 16-bit PCM WAV (`.wav`) at the
-requested output rate. It writes to a temporary file next to the output and
-renames it on success.
+requested output rate. Video streams are ignored (`-vn`). It writes to a
+temporary file next to the destination and renames it on success; on failure no
+output is left behind.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--bin PATH` | `build/undeafen3` | Engine binary |
-| `--weights PATH` | `weights/undeafen3_fp32.bin` | Exported weight file |
+| `--bin PATH` | `build/undeafen3` | Engine binary (`UNDEAFEN3_BIN` overrides the default) |
+| `--weights PATH` | `weights/undeafen3_fp32.bin` | Exported weight file (`UNDEAFEN3_WEIGHTS` overrides the default) |
 | `--atten-db DB` | `100` | Attenuation limit in dB (`100` disables mixing, values below `0.01` behave like `0`) |
 | `--out-rate HZ` | `24000` | Output sample rate |
-| `--threads N` | engine default (`1`) | `1`, `2` or `3` |
-| `--block N` | engine default (`64`) | Hops per processing block |
+| `--threads N` | `3` | `1`, `2` or `3` engine threads |
+| `--block N` | `64` | Hops per processing block (1 hop = 10 ms) |
 | `--` | | Pass remaining arguments verbatim to the engine |
+| `-h`, `--help` | | Print usage |
 
-Environment variables `UNDEAFEN3_BIN`, `UNDEAFEN3_WEIGHTS`, `ATTEN_DB` and
-`OUT_RATE` provide the same defaults. On Linux, `ENGINE_CPUS=0,1` wraps only
-the engine process in `taskset -c 0,1`.
+Environment variables `UNDEAFEN3_BIN`, `UNDEAFEN3_WEIGHTS`, `ATTEN_DB`,
+`OUT_RATE`, `THREADS` and `ENGINE_CPUS` provide defaults. On Linux,
+`ENGINE_CPUS=0,1` wraps only the engine process in `taskset -c 0,1` (requiring
+`taskset`); this is optional and is not applied on other platforms.
 
-Output length is `N - 1440` samples at 48 kHz (before resampling), where `N`
-is the input length in samples; see [Processing details](#processing-details).
+Output length is `N - 1440` samples at 48 kHz (before resampling), where `N` is
+the input length in samples; see [Processing details](#processing-details).
 
 ### Raw engine
 
 ```bash
-build/undeafen3 weights/undeafen3_fp32.bin --threads 2 < in.s16 > out.s16
+# raw pipe; defaults to --threads 3 --block 64 --atten-db 100
+build/undeafen3 weights/undeafen3_fp32.bin < in.s16 > out.s16
+
+# the same file with one thread (byte-identical output)
+build/undeafen3 weights/undeafen3_fp32.bin --threads 1 < in.s16 > out.s16
 ```
 
 Input and output are headerless signed 16-bit little-endian mono PCM at 48 kHz.
@@ -139,27 +215,49 @@ undeafen3 WEIGHTS.bin --factory JOBS.tsv [--streams N] [--threads 1|2]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--block N` | `64` | Hops per block (one hop = 480 input samples = 10 ms) |
-| `--threads N` | `1` | `1`: single-threaded; `2`: encoder-DF/decoder work on a helper thread; `3`: additionally pipelines blocks across two engine states (single-file mode only) |
-| `--atten-db DB` | `100` | Maximum attenuation in dB; `>= 100` disables attenuation mixing |
-| `--factory FILE` | | Batch mode job list, one `INPUT<TAB>OUTPUT` per line |
-| `--streams N` | `1` | Factory worker threads (one engine state each, shared weights) |
-| `--out-rate HZ` | `24000` | Factory-mode output sample rate |
-| `--lockstep` | off | Experimental factory scheduler that advances streams in lockstep |
-| `--pool N` | `--streams` | Worker pool size for `--lockstep` |
+| `--block N` | `64` | Hops per block (one hop = 480 input samples = 10 ms). 64 is the recommended value; other sizes change memory/latency only and produce the same output. |
+| `--threads N` | `3` single-file, `2` factory | `1`: single-threaded; `2`: encoder-DF/decoder work on a helper thread; `3`: additionally pipelines blocks across two engine states (single-file mode only). Factory mode accepts `1` or `2`. All modes produce byte-identical output. |
+| `--atten-db DB` | `100` | Maximum attenuation in dB; `>= 100` disables attenuation mixing. Lower values mix back some of the noisy signal with weight `10^(-db/20)`. |
+| `--factory FILE` | | Batch mode job list, one `INPUT<TAB>OUTPUT` per line (see below). |
+| `--streams N` | `8` | Factory worker threads, each with its own engine state; all share one copy of the weights. Also the number of files processed concurrently. |
+| `--out-rate HZ` | `24000` | Output sample rate written by factory-mode `ffmpeg` encoding. |
+| `--lockstep` | off | Experimental factory scheduler that advances all streams in lockstep with a shared thread pool. Slower than the default in our measurements; kept for reference. |
+| `--pool N` | `--streams` | Worker pool size used with `--lockstep`. |
 
-#### Factory (batch) mode
+### Choosing options
+
+- **Single file:** defaults (`--threads 3 --block 64`) are the fastest. For the
+  best result on Linux, keep the process on 4 hardware threads within one CCD/CCX
+  (`ENGINE_CPUS=2,3,4,5` or `taskset -c 2,3,4,5`). Without pinning it still
+  works, just a little slower. On memory-constrained machines use `--threads 1`
+  or `2` (lower peak memory, same output).
+- **Many files:** use factory mode (`--factory jobs.tsv`) with its defaults
+  (`--streams 8 --threads 2`). Tune `--streams` to your CPU: roughly one stream
+  per two hardware threads. On a 16-core/32-thread Ryzen, `8 x 2` with the
+  process restricted to the 16 physical cores (`taskset -c 0-15`) is fastest;
+  `--streams 4 --threads 2` suits a smaller 4-8 core machine. `--streams 1
+  --threads 3` is valid but single-file mode is better for one job.
+- **Attenuation:** `--atten-db 100` is the model's full output. Lower values
+  (e.g. `6` or `12`) are useful when you want a gentler noise reduction.
+- **Sample rate:** the model always runs at 48 kHz mono; the wrapper decodes to
+  48 kHz and resamples the output to `--out-rate` (default 24 kHz). If you
+  need 48 kHz output, pass `--out-rate 48000`.
+
+### Factory (batch) mode
 
 ```bash
 # jobs.tsv: one INPUT<TAB>OUTPUT line per file
-build/undeafen3 weights/undeafen3_fp32.bin --factory jobs.tsv --streams 4 --threads 1
+printf '%s\t%s\n' in1.m4a out1.flac in2.m4a out2.flac > jobs.tsv
+build/undeafen3 weights/undeafen3_fp32.bin --factory jobs.tsv   # 8 streams x 2 threads
 ```
 
 Each job is processed by an internal `ffmpeg` decode -> engine -> `ffmpeg` FLAC
-encode pipeline (so `ffmpeg` must be on `PATH`). Output paths should end in
-`.flac`; results are written via a temp file and rename, and the worker logs
-one `[ok]` or `[fail]` line per job. Failed jobs leave no output file and do
-not stop the remaining jobs; the process exits non-zero if any job failed.
+encode pipeline (so `ffmpeg` must be on `PATH`). `INPUT` can be any format
+`ffmpeg` decodes; `OUTPUT` should end in `.flac`. Results are written via a
+temp file and rename, and the worker logs one `[ok]` or `[fail]` line per job.
+Failed jobs leave no output file and do not stop the remaining jobs; the
+process exits non-zero if any job failed. The engine does not skip existing
+outputs: filter your job list first if you want resume/skip-present behaviour.
 `--lockstep` is an alternative experimental scheduler for the same job list;
 the default factory scheduler is the recommended batch mode.
 
@@ -172,6 +270,10 @@ the default factory scheduler is the recommended batch mode.
   meaningful with `--threads 1`.
 - The legacy names `DFN3RT_PIN` and `DFN3RT_PROF` are still accepted for the
   two variables above.
+
+Note: `UNDEAFEN3_PIN` is enabled by the *presence* of the variable; any value,
+including `0`, turns pinning on. Leave it unset to keep the process's normal
+CPU affinity.
 
 ## Processing details
 
@@ -261,6 +363,9 @@ scripts/undeafen3.sh            one-file ffmpeg wrapper (FLAC/WAV)
 tests/smoke.sh                  tiny end-to-end checks
 ```
 
+Prebuilt binaries are distributed through GitHub Releases, not tracked in the
+repository.
+
 ## Limitations
 
 - Runs DeepFilterNet3 only (48 kHz model; the raw interface requires 48 kHz
@@ -269,8 +374,8 @@ tests/smoke.sh                  tiny end-to-end checks
 - The engine is a process-level tool, not a library; there is no C API.
 - RMS-silence skipping found in some upstream streaming paths is not modelled;
   with the stock model's default thresholds it does not trigger.
-- The build produces a native binary; no prebuilt binaries or model weights are
-  distributed here.
+- The build produces a native binary by default; use `ARCH_FLAGS` for a more
+  portable build. No model weights are distributed here.
 
 ## License and attribution
 

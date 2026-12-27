@@ -1806,11 +1806,16 @@ int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
                  "usage: undeafen3 WEIGHTS.bin [--block 64] [--threads 1|2|3] [--atten-db 100] < s16le > s16le\n"
-                 "       undeafen3 WEIGHTS.bin --factory JOBS.tsv [--streams N] [--threads 1|2] [--out-rate 24000]\n");
+                 "       undeafen3 WEIGHTS.bin --factory JOBS.tsv [--streams 8] [--threads 1|2] [--out-rate 24000]\n"
+                 "Defaults: single-file --threads 3 (best pipelined mode);\n"
+                 "          factory --streams 8 --threads 2 (best batch mode).\n");
     return 2;
   }
   // Default block: 64 hops (0.64 s), small enough for cache-friendly scratch.
-  int block = 64, threads = 1, streams = 1, out_rate = 24000, pool = 0;
+  // Defaults are the fastest measured configurations: single-file uses the
+  // 3-thread pipeline; factory mode uses 8 streams x 2 threads sharing one
+  // weight copy. Any of them can be overridden on the command line.
+  int block = 64, threads = 0, streams = 0, out_rate = 24000, pool = 0;
   bool lockstep = false;
   float atten = 100.f;
   const char* factory = nullptr;
@@ -1824,6 +1829,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--lockstep")) lockstep = true;
     else if (!std::strcmp(argv[i], "--pool") && i + 1 < argc) pool = std::atoi(argv[++i]);
   }
+  if (threads == 0) threads = factory ? 2 : 3;
+  if (streams == 0) streams = 8;
   if (factory && lockstep)
     return run_lockstep(argv[1], factory, std::max(1, streams), block, atten,
                         pool > 0 ? pool : std::max(1, streams), out_rate) ? 1 : 0;

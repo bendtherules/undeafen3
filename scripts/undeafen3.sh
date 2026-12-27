@@ -14,7 +14,7 @@ BIN="${UNDEAFEN3_BIN:-$repo_dir/build/undeafen3}"
 WEIGHTS="${UNDEAFEN3_WEIGHTS:-$repo_dir/weights/undeafen3_fp32.bin}"
 ATTEN_DB="${ATTEN_DB:-100}"
 OUT_RATE="${OUT_RATE:-24000}"
-THREADS=""
+THREADS="${THREADS:-3}"
 BLOCK=""
 ENGINE_EXTRA=()
 HAS_EXTRA=0
@@ -34,18 +34,19 @@ Options:
                      weights/undeafen3_fp32.bin)
   --atten-db DB      attenuation limit in dB, 0..100 (default: 100 = no limit)
   --out-rate HZ      output sample rate in Hz (default: 24000)
-  --threads N        engine threads: 1, 2 or 3 (default: engine default, 1)
-  --block N          hops per block (default: engine default, 64)
+  --threads N        engine threads: 1, 2 or 3 (default: 3, pipelined)
+  --block N          hops per block (default: 64)
   -h, --help         show this help
   --                 pass all remaining arguments verbatim to the engine
 
-Environment: UNDEAFEN3_BIN, UNDEAFEN3_WEIGHTS, ATTEN_DB, OUT_RATE, ENGINE_CPUS
+Environment: UNDEAFEN3_BIN, UNDEAFEN3_WEIGHTS, ATTEN_DB, OUT_RATE, THREADS, ENGINE_CPUS
   ENGINE_CPUS (Linux, optional): comma-separated CPU list for `taskset -c`
   around the engine process only.
 
 Examples:
-  scripts/undeafen3.sh noisy.m4a clean.flac --threads 2
+  scripts/undeafen3.sh noisy.m4a clean.flac
   scripts/undeafen3.sh --out-rate 48000 --atten-db 12 noisy.wav clean.wav
+  ENGINE_CPUS=2,3,4,5 scripts/undeafen3.sh noisy.m4a clean.flac   # Linux: pin to one CCD
 EOF
 }
 
@@ -97,7 +98,7 @@ cleanup() { rm -f -- "$tmp"; }
 trap cleanup EXIT
 
 engine=("$BIN" "$WEIGHTS" --atten-db "$ATTEN_DB")
-[ -n "$THREADS" ] && engine+=(--threads "$THREADS")
+engine+=(--threads "$THREADS")
 [ -n "$BLOCK" ] && engine+=(--block "$BLOCK")
 if [ "$HAS_EXTRA" -eq 1 ]; then engine+=("${ENGINE_EXTRA[@]}"); fi
 
