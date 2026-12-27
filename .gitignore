@@ -1,5 +1,6 @@
 # Build outputs
 /build/
+/wasm/dist/
 *.o
 
 # Weight files (exported by scripts/export_weights.py; not part of the repo)

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>undeafen3 · DeepFilterNet3 in the browser</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>undeafen3 <span>in the browser</span></h1>
+    <p>DeepFilterNet3 speech enhancement compiled to WebAssembly. Everything
+    runs locally in a Web Worker: your audio and the weight file never leave
+    this page.</p>
+  </header>
+
+  <section class="card" id="step-weights">
+    <h2><span class="n">1</span> Weights</h2>
+    <p>Load an exported <code>DFN3RT01</code> weight file
+    (<code>scripts/export_weights.py</code>, about 8.5 MB). It is not hosted
+    here. You can also pass <code>?weights=URL</code> in the page address.</p>
+    <label class="file">
+      <input type="file" id="weights-file">
+      <span>Choose weight file…</span>
+    </label>
+    <p class="status" id="weights-status">No weights loaded.</p>
+  </section>
+
+  <section class="card" id="step-options">
+    <h2><span class="n">2</span> Options</h2>
+    <div class="grid">
+      <label>Attenuation limit (dB)
+        <input type="number" id="atten" value="100" min="0" max="100" step="1">
+        <small>100 = full model output; 6–12 = gentler</small>
+      </label>
+      <label>Threads
+        <select id="threads">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+        </select>
+        <small id="threads-note"></small>
+      </label>
+      <label>Block (hops)
+        <input type="number" id="block" value="64" min="1" max="512" step="1">
+        <small>10 ms per hop; output is identical for any block</small>
+      </label>
+    </div>
+  </section>
+
+  <section class="card" id="step-audio">
+    <h2><span class="n">3</span> Audio</h2>
+    <p>Any format your browser can decode. It is downmixed to mono and
+    resampled to 48 kHz before processing.</p>
+    <label class="file">
+      <input type="file" id="audio-file" accept="audio/*,video/*" disabled>
+      <span>Choose audio file…</span>
+    </label>
+    <div class="progress" hidden id="progress"><div id="bar"></div></div>
+    <p class="status" id="audio-status"></p>
+    <dl class="stats" id="stats" hidden></dl>
+  </section>
+
+  <section class="card" id="step-result" hidden>
+    <h2><span class="n">4</span> Result</h2>
+    <div class="ab">
+      <div>
+        <h3>A · original <small>(48 kHz mono)</small></h3>
+        <audio id="player-a" controls preload="auto"></audio>
+      </div>
+      <div>
+        <h3>B · enhanced</h3>
+        <audio id="player-b" controls preload="auto"></audio>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="ab-toggle" type="button">Play A/B (switch at same position)</button>
+      <a id="download" class="button" download>Download enhanced WAV (16-bit, 48 kHz)</a>
+    </div>
+  </section>
+
+  <footer>
+    <a href="https://github.com/bendtherules/undeafen3">github.com/bendtherules/undeafen3</a>
+    · model: <a href="https://github.com/Rikorose/DeepFilterNet">DeepFilterNet3</a>
+    (MIT / Apache-2.0)
+  </footer>
+</main>
+<script type="module" src="app.mjs"></script>
+</body>
+</html>

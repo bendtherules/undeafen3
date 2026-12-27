@@ -27,7 +27,8 @@
 //     (one process, shared weights, IN<TAB>OUT job list, spawns ffmpeg)
 //   One-file wrapper: scripts/undeafen3.sh IN OUT
 // Weights: scripts/export_weights.py (eval BatchNorm folded, FP32).
-// Build:   make  (see Makefile for Linux x86-64 and macOS arm64 flags)
+// Build:   make  (see Makefile for Linux x86-64 and macOS arm64 flags);
+//          make wasm for WebAssembly (wasm/build.sh, Emscripten)
 // Env:     UNDEAFEN3_PIN=1 pins the main/helper threads to the first two CPUs
 //          of the process affinity mask (Linux; legacy DFN3RT_PIN accepted).
 //          UNDEAFEN3_PROF=1 prints per-section timings (legacy DFN3RT_PROF
@@ -63,6 +64,9 @@
 #endif
 #if defined(__AVX512F__)
 #include <immintrin.h>
+#endif
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 #include "pocketfft_hdronly.hpp"
@@ -115,6 +119,36 @@ struct Weights {
       t[name] = std::move(v);
     }
     std::fclose(f);
+  }
+  /**
+   * Parse the same DFN3RT01 format from memory (used by the WebAssembly build,
+   * where the weights arrive as an ArrayBuffer). Little-endian host assumed.
+   * Returns false, leaving `t` partially filled, on a bad magic or truncated
+   * data instead of exiting. Example: load_mem(buf, 8534000) -> true.
+   */
+  bool load_mem(const uint8_t* p, size_t size) {
+    size_t off = 0;
+    // Copy `n` bytes from the buffer if they are all present.
+    auto rd = [&](void* dst, size_t n) {
+      if (size - off < n) return false;
+      std::memcpy(dst, p + off, n);
+      off += n;
+      return true;
+    };
+    char magic[8];
+    uint32_t n;
+    if (!rd(magic, 8) || std::memcmp(magic, "DFN3RT01", 8) || !rd(&n, 4)) return false;
+    for (uint32_t i = 0; i < n; i++) {
+      uint16_t l; uint32_t cnt;
+      if (!rd(&l, 2)) return false;
+      std::string name(l, '\0');
+      if (!rd(name.data(), l) || !rd(&cnt, 4)) return false;
+      if ((size - off) / 4 < cnt) return false;
+      std::vector<float> v(cnt);
+      rd(v.data(), (size_t)cnt * 4);
+      t[name] = std::move(v);
+    }
+    return true;
   }
   /** Tensor by name, checking the expected element count. */
   const std::vector<float>& get(const std::string& k, size_t numel) const {
@@ -191,11 +225,59 @@ static void gemm_tile(int M, int K, const float* X, int ldx, const float* W, int
 static void gemm_generic(int M, int N, int K, const float* X, int ldx, const float* W, int ldw,
                          float* Y, int ldy, bool accumulate);
 
+#if defined(__wasm_simd128__)
+/**
+ * WebAssembly SIMD128 register tile: Y[0:R, 0:4V] (+)= X[0:R, :] * W[:, 0:4V].
+ * Engines map wasm v128 values onto 16 xmm (x86-64) or 32 NEON registers;
+ * in V8 on x86-64, tiles with 12 accumulators spilled and were ~20% slower
+ * than 8-9 (2x16 was fastest in Node on a Ryzen 9950X). Each output is still
+ * init + sum over k in order, one rounded multiply then one rounded add per
+ * term (wasm has no FMA), i.e. the same arithmetic as the scalar tiles.
+ */
+template <int R, int V>
+static inline void wasm_tile(int K, const float* X, int ldx, const float* W, int ldw, float* Y, int ldy,
+                             bool accumulate) {
+  v128_t a[R][V];
+  for (int r = 0; r < R; r++)
+    for (int v = 0; v < V; v++)
+      a[r][v] = accumulate ? wasm_v128_load(Y + (size_t)r * ldy + 4 * v) : wasm_f32x4_splat(0.f);
+  for (int k = 0; k < K; k++) {
+    v128_t w[V];
+    for (int v = 0; v < V; v++) w[v] = wasm_v128_load(W + (size_t)k * ldw + 4 * v);
+    for (int r = 0; r < R; r++) {
+      const v128_t x = wasm_v128_load32_splat(X + (size_t)r * ldx + k);
+      for (int v = 0; v < V; v++) a[r][v] = wasm_f32x4_add(a[r][v], wasm_f32x4_mul(x, w[v]));
+    }
+  }
+  for (int r = 0; r < R; r++)
+    for (int v = 0; v < V; v++) wasm_v128_store(Y + (size_t)r * ldy + 4 * v, a[r][v]);
+}
+
+// Main tile: WASM_GEMM_R rows x (4 * WASM_GEMM_V) columns.
+#ifndef WASM_GEMM_R
+#define WASM_GEMM_R 2
+#endif
+#ifndef WASM_GEMM_V
+#define WASM_GEMM_V 4
+#endif
+/** All rows of one 4V-wide column strip: R-row tiles, then single rows. */
+template <int R, int V>
+static void wasm_strip(int M, int K, const float* X, int ldx, const float* W, int ldw, float* Y, int ldy,
+                       bool accumulate) {
+  int m = 0;
+  for (; m + R <= M; m += R)
+    wasm_tile<R, V>(K, X + (size_t)m * ldx, ldx, W, ldw, Y + (size_t)m * ldy, ldy, accumulate);
+  for (; m < M; m++)
+    wasm_tile<1, V>(K, X + (size_t)m * ldx, ldx, W, ldw, Y + (size_t)m * ldy, ldy, accumulate);
+}
+#endif
+
 /**
  * Y[M x N] (+)= X[M x K] * W[K x N]  (row-major with leading dims).
  * W is K-major (row k holds N outputs). accumulate=false overwrites Y.
- * Dispatch: Accelerate cblas_sgemm on macOS (AMX); otherwise GEMM_NT-wide
- * tiles plus specialised tails for the widths this model uses (60/48/32/16/10/5).
+ * Dispatch: Accelerate cblas_sgemm on macOS (AMX); WebAssembly SIMD128 tiles
+ * (wasm_strip) under -msimd128; otherwise GEMM_NT-wide tiles plus specialised
+ * tails for the widths this model uses (60/48/32/16/10/5).
  * Example: pointwise conv over P positions = gemm(P, 64, 64, in, 64, Wt, 64, out, 64, false).
  */
 static void gemm(int M, int N, int K, const float* X, int ldx, const float* W, int ldw,
@@ -204,6 +286,20 @@ static void gemm(int M, int N, int K, const float* X, int ldx, const float* W, i
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, M, N, K, 1.f, X, ldx, W, ldw,
               accumulate ? 1.f : 0.f, Y, ldy);
   return;
+#endif
+#if defined(__wasm_simd128__)
+  {
+    // Main-width strips, then 8- and 4-wide strips, then scalar columns
+    // (e.g. N = 60 with the default 16-wide main strips = 3 x 16 + 8 + 4).
+    constexpr int SW = 4 * WASM_GEMM_V;
+    int c = 0;
+    for (; c + SW <= N; c += SW)
+      wasm_strip<WASM_GEMM_R, WASM_GEMM_V>(M, K, X, ldx, W + c, ldw, Y + c, ldy, accumulate);
+    for (; c + 8 <= N; c += 8) wasm_strip<4, 2>(M, K, X, ldx, W + c, ldw, Y + c, ldy, accumulate);
+    for (; c + 4 <= N; c += 4) wasm_strip<8, 1>(M, K, X, ldx, W + c, ldw, Y + c, ldy, accumulate);
+    if (c < N) gemm_generic(M, N - c, K, X, ldx, W + c, ldw, Y + c, ldy, accumulate);
+    return;
+  }
 #endif
   int n0 = 0;
   for (; n0 + GEMM_NT <= N; n0 += GEMM_NT)
@@ -370,6 +466,28 @@ struct GRULayer {
               a[r] = _mm512_fmadd_ps(_mm512_loadu_ps(w + (size_t)r * 4096 + k * 16), hb, a[r]);
           }
           for (int r = 0; r < 8; r++) _mm512_storeu_ps(gh + (jb + r) * 16, a[r]);
+        }
+      }
+#elif defined(__wasm_simd128__)
+      {
+        // WebAssembly SIMD128 version of the packed vertical GEMV: 2 row-blocks
+        // (32 outputs, 8 v128 accumulators) per pass over k, bias as init,
+        // broadcast h[k]; per output the same order as the AVX-512 path
+        // (b + w0*h0 + w1*h1 + ...), with separate multiply and add.
+        for (int jb = 0; jb < 48; jb += 2) {
+          const float* w = whh_p + (size_t)jb * 256 * 16;
+          v128_t a[8];
+          for (int r = 0; r < 8; r++) a[r] = wasm_v128_load(bhh + jb * 16 + 4 * r);
+          for (int k = 0; k < 256; k++) {
+            const v128_t hb = wasm_f32x4_splat(h[k]);
+            const float* w0 = w + k * 16;
+            const float* w1 = w0 + 4096;
+            for (int r = 0; r < 4; r++) {
+              a[r] = wasm_f32x4_add(a[r], wasm_f32x4_mul(wasm_v128_load(w0 + 4 * r), hb));
+              a[4 + r] = wasm_f32x4_add(a[4 + r], wasm_f32x4_mul(wasm_v128_load(w1 + 4 * r), hb));
+            }
+          }
+          for (int r = 0; r < 8; r++) wasm_v128_store(gh + jb * 16 + 4 * r, a[r]);
         }
       }
 #elif defined(__AVX512F__)
@@ -1802,6 +1920,9 @@ static int run_lockstep(const char* weights, const char* jobs_path, int streams,
 
 }  // namespace
 
+// UNDEAFEN3_NO_MAIN: build the engine as a library (wasm/ includes this file
+// and adds its own C API instead of the stdin/stdout CLI).
+#ifndef UNDEAFEN3_NO_MAIN
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
@@ -1861,3 +1982,4 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 21; i++) std::fprintf(stderr, "PROF %-9s %.3f s\n", g_prof_name[i], g_prof[i]);
   return 0;
 }
+#endif  // UNDEAFEN3_NO_MAIN

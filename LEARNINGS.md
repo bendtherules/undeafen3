@@ -153,6 +153,65 @@ indirection from the inner loops.
   The release binaries are built for a wider target (`x86-64-v3` on Linux,
   `apple-m1` on macOS arm64) and pass the same smoke tests.
 
+## WebAssembly (Emscripten, SIMD128)
+
+Measured in Node.js 24 and headless Chromium 156 on the Ryzen 9950X, with the
+runs restricted to four SMT hardware threads while another job used the paired
+physical cores, so the absolute numbers are low. Every comparison below was run back
+to back under the same conditions.
+
+- **Compile, don't rewrite.** The single-file C++17 engine and pocketfft
+  compiled with `em++ -O3 -msimd128` unchanged apart from an `UNDEAFEN3_NO_MAIN`
+  guard and an in-memory weight parser. A C wrapper (`wasm/src`) includes the
+  engine source as one translation unit and adds a push/pull session API. The
+  first build ran at 30x realtime on one thread with correct output, so no
+  language switch was needed.
+- **Register pressure decides the GEMM tile.** V8 maps WASM `v128` values onto
+  16 xmm registers on x86-64 and keeps a scratch register, so the native 8x32
+  tile (64 accumulators) and 12-accumulator tiles spilled. Explicit SIMD128
+  tiles with 8-9 accumulators were fastest; 2 rows x 16 columns won (45x vs 37x
+  for 6x8 and 30x for the auto-vectorized native tile).
+- **Packed vertical GEMV for the GRU in WASM too.** Using the AVX-512 path's
+  `[48][256][16]` weight layout with 2 row-blocks (8 `v128` accumulators) per
+  pass removed the horizontal reductions of the portable kernel. It also puts
+  each output in the same order as the AVX-512 path (bias, then `k = 0..255`).
+- **Tiling never changes the result.** Every output is the bias or an existing
+  value plus the products in `k` order, so tile shape and vector width only
+  change speed. WASM has no FMA: `-ffp-contract=fast` and `off` produced
+  identical output, and the result does not depend on the browser or CPU.
+- **Relaxed SIMD is not exact.** `f32x4.relaxed_madd` was about 5% faster
+  (51.7x vs 49.5x), but it may or may not fuse depending on the CPU, so the
+  same file could give different results on different machines. It is not
+  shipped.
+- **Threads map well.** The engine's `std::thread`/mutex/condvar helpers run
+  unchanged on Emscripten pthreads (`PTHREAD_POOL_SIZE=3`). The `--threads 3`
+  two-state pipeline was reimplemented for push-based input (block `b+1`
+  encodes while block `b` decodes; output lags one block until `flush()`).
+  1/2/3 threads gave 48x/61x/90x in Node, and output stayed byte-identical
+  across thread counts.
+- **Result vs native:** one WASM thread matched the native `x86-64-v3` (AVX2 +
+  FMA) build (47.7x vs 46.5x) because its GRU GEMV is the packed vertical one,
+  and reached about 60% of the AVX-512 build. The AVX2 native path could adopt
+  the packed vertical GEMV as well (see ideas below).
+- **Parity:** output is not byte-identical to native (native uses FMA and a
+  different GRU order on AVX2), but it has the same length, correlation
+  0.99999998 and at most 1 LSB difference, like the gap between the two native
+  builds. Even the first WASM build, which still used the portable kernels,
+  differed from a native SSE2 build without FMA (same kernels) by 1 LSB on
+  about 0.01% of samples (libm and compiler differences), so bit-exactness
+  across toolchains was not pursued.
+- **Browser input conversion is not uniform.** Chromium decodes 16-bit PCM as
+  `s/32767` for positive samples and `s/32768` for negative ones. An attempt to
+  undo a symmetric `/32768` mapping made things worse. The demo now passes the
+  decoder's floats through unchanged and documents the 1 LSB effect.
+- **ffmpeg vs browser decoding** of the same compressed file differs in gain
+  (ffmpeg's stereo-to-mono downmix gave about -3.6 dB here) and in
+  resampling. The model is not gain-invariant, so compare engines on PCM
+  input, not on files decoded by different tools.
+- **Cross-origin isolation is the cost of threads.** `SharedArrayBuffer` needs
+  COOP/COEP headers, which static hosts such as GitHub Pages cannot set. The
+  API falls back to the single-threaded module when isolation is missing.
+
 ## Ideas not tried yet
 
 - Metal offload of block-batched encoder GEMMs, one block ahead, with a parity
@@ -164,3 +223,8 @@ indirection from the inner loops.
   on lower-core-count ARM machines.
 - Direct WAV/FLAC reading without `ffmpeg` pipes for single-file use, trading
   code size for slightly lower startup overhead.
+- Use the packed vertical GRU GEMV on AVX2 (`x86-64-v3`) builds; on WASM the
+  same layout beat the horizontal-reduction kernel.
+- WebAssembly: a streaming decoder in the demo for very long files, a
+  `coi-serviceworker` style shim so static hosts can offer threads, and
+  testing on Firefox and Safari.

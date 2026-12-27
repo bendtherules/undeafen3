@@ -2,6 +2,8 @@
 #
 #   make            build build/undeafen3
 #   make test       run the smoke test (needs UNDEAFEN3_WEIGHTS or weights/undeafen3_fp32.bin)
+#   make wasm       WebAssembly builds + static demo tree in wasm/dist/ (needs emsdk)
+#   make wasm-test  WASM parity tests in Node.js (needs make, make wasm and weights)
 #   make clean      remove build outputs
 #
 # Override WEIGHTS to point at an exported weight file elsewhere.
@@ -30,7 +32,7 @@ BUILD_DIR := build
 TARGET := $(BUILD_DIR)/undeafen3
 WEIGHTS ?= weights/undeafen3_fp32.bin
 
-.PHONY: all clean test
+.PHONY: all clean test wasm wasm-test
 
 all: $(TARGET)
 
@@ -41,5 +43,13 @@ $(TARGET): src/undeafen3.cpp third_party/pocketfft/pocketfft_hdronly.hpp
 test: $(TARGET)
 	UNDEAFEN3_BIN="$(CURDIR)/$(TARGET)" UNDEAFEN3_WEIGHTS="$(WEIGHTS)" bash tests/smoke.sh
 
+# WebAssembly (needs Emscripten's em++ on PATH, or EMSDK=/path/to/emsdk):
+# single-threaded + pthreads builds and the static release tree in wasm/dist/.
+wasm:
+	bash wasm/build.sh dist
+
+wasm-test:
+	UNDEAFEN3_BIN="$(CURDIR)/$(TARGET)" UNDEAFEN3_WEIGHTS="$(WEIGHTS)" bash tests/wasm.sh
+
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) wasm/dist

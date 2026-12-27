@@ -4,6 +4,10 @@ A **very fast** standalone C++17 streaming runtime for the stock FP32
 **DeepFilterNet3** speech enhancement model. CPU-only, with no Python or ML
 runtime dependencies.
 
+It also runs in web browsers and Node.js as WebAssembly, with a small
+JavaScript API and a static demo page; audio is processed on the device. See
+[WebAssembly / browser](#webassembly--browser).
+
 ## Performance
 
 Measured on the stock FP32 weights. **Speed** is audio duration divided by wall
@@ -185,13 +189,15 @@ and batch mode.
   mode uses 8 streams x 2 threads (`--streams 8 --threads 2`). Both are the
   best-performing settings we measured and can be overridden on the command
   line.
-- Platform support: Linux x86-64 and macOS arm64 builds are described below.
+- Platform support: Linux x86-64 and macOS arm64 builds are described below,
+  plus a WebAssembly build for browsers and Node.js.
 
 ## Install from a release
 
 Prebuilt binaries are attached to [GitHub
 Releases](https://github.com/bendtherules/undeafen3/releases) (Linux x86-64,
-macOS arm64), together with SHA-256 checksums. Extract the archive and put
+macOS arm64, and from v0.2.0 a `-wasm.tar.gz` with the WebAssembly build and
+demo), together with SHA-256 checksums. Extract the archive and put
 `undeafen3` on your `PATH`, or pass it with `--bin`. Prebuilt binaries are not
 committed to the repository; the exported weight file is not bundled and is
 built with `scripts/export_weights.py` (see below).
@@ -391,6 +397,198 @@ Note: `UNDEAFEN3_PIN` is enabled by the *presence* of the variable; any value,
 including `0`, turns pinning on. Leave it unset to keep the process's normal
 CPU affinity.
 
+## WebAssembly / browser
+
+The same engine source compiles with [Emscripten](https://emscripten.org) to
+WebAssembly SIMD128. The `wasm/` directory adds a push/pull C API around the
+engine, an ES module API for browsers, Web Workers and Node.js, a static demo
+page and a Node.js runner. No `ffmpeg` is involved: the demo decodes audio with
+the browser's WebAudio decoder.
+
+```
+wasm/build.sh                    Emscripten build (single | threads | dist)
+wasm/src/undeafen3_wasm.cpp      C API (includes src/undeafen3.cpp, no main)
+wasm/lib/undeafen3.mjs           JS API: createUndeafen3(), process(), push()/flush()
+wasm/lib/wav.mjs                 16-bit WAV writer used by the demo
+wasm/demo/                       index.html, app.mjs (page), worker.mjs (engine in a Web Worker)
+wasm/node/run.mjs                IN.s16 OUT.s16 WEIGHTS.bin runner (tests, benchmarks)
+wasm/node/compare.mjs            s16 parity checker (length, identical samples, correlation)
+wasm/serve.py                    static server with COOP/COEP headers (threaded build)
+```
+
+### Building the WebAssembly module
+
+```bash
+# once: install the Emscripten SDK anywhere outside the repo
+git clone https://github.com/emscripten-core/emsdk.git ~/emsdk
+~/emsdk/emsdk install latest && ~/emsdk/emsdk activate latest
+source ~/emsdk/emsdk_env.sh
+
+make wasm          # = wasm/build.sh dist
+```
+
+`wasm/build.sh single` builds `wasm/dist/undeafen3.{mjs,wasm}` (single
+thread); `threads` adds the pthreads build `wasm/dist/undeafen3-mt.{mjs,wasm}`;
+`dist` builds both and assembles the static release tree
+`wasm/dist/undeafen3-wasm/` (`dist/ lib/ demo/ node/ serve.py`). The build was
+tested with Emscripten 7.0.5. The flags are `-O3 -msimd128` plus the native
+build's math flags. The module is a `MODULARIZE`d ES module for
+`web,worker,node`, has a growable heap and no filesystem, and is about 250 KB of
+`.wasm` per build.
+
+On WebAssembly the engine uses dedicated SIMD128 kernels for the block GEMMs
+(2 x 16 register tiles) and the GRU recurrence (the same packed vertical GEMV
+layout as the AVX-512 path). WebAssembly has no fused multiply-add, so every
+product and sum is rounded separately. The output is therefore the same on
+every browser and CPU, and identical for all thread counts, block sizes and
+input chunkings.
+
+### JavaScript API
+
+```js
+import { createUndeafen3, outputLength } from './lib/undeafen3.mjs';
+
+const weights = await (await fetch('undeafen3_fp32.bin')).arrayBuffer();  // or a File
+const e = await createUndeafen3({ weights, attenDb: 100, block: 64, threads: 1 });
+
+// whole clip: 48 kHz mono Int16Array (scaled by 1/32767 like the CLI) or
+// Float32Array (1.0 = full scale, used as-is)
+const out = e.process(samples, { onProgress: (done, total) => {} });  // Int16Array
+// out.length === outputLength(samples.length) === max(N - 1440, 0)
+
+// streaming: push any chunk sizes, output arrives in whole blocks
+e.reset();
+for (const chunk of chunks) sink(e.push(chunk));   // Int16Array, often empty
+sink(e.flush());                                   // rest, incl. zero-filled partial hop
+
+e.modelSeconds();  // time spent in the model since reset()
+e.destroy();
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `weights` | required | `ArrayBuffer`/typed array with a `DFN3RT01` file from `scripts/export_weights.py` |
+| `attenDb` | `100` | Same as `--atten-db` |
+| `block` | `64` | Same as `--block` (hops per block); latency/memory only, output unchanged |
+| `threads` | `1` | `1`, `2` or `3`, same meaning as the CLI's `--threads`; `> 1` loads the pthreads build and falls back to `1` (reported in `e.threads`) when `SharedArrayBuffer` is unavailable |
+| `moduleUrl`, `moduleArgs` | | Override the Emscripten glue URL or pass module options (`locateFile`, `wasmBinary`, ...) |
+
+Semantics match the CLI's single-file mode: the first 1440 samples are dropped,
+a trailing partial hop is zero-filled, and output is `trunc(x * 32767)`
+saturated to 16 bits. One engine handles one stream at a time; create several
+engines for parallel streams. Engines from the same build share one module
+instance and heap; a threaded engine created while another threaded engine
+is alive gets its own instance and pthread pool. Invalid, truncated or incomplete weight files
+reject the `createUndeafen3()` promise with an error. The helpers
+`threadsSupported()`, `outputLength()`, `SAMPLE_RATE`, `DELAY_SAMPLES` and
+`HOP_SAMPLES` are exported too.
+
+### Demo page
+
+`wasm/demo/index.html` is a static page with no runtime build step:
+
+1. Load weights: pick the exported weight file, or add `?weights=URL` to the
+   page address. No weights are hosted; a cross-origin URL must send CORS
+   headers.
+2. Pick an audio file. The browser decodes it (`decodeAudioData`) and an
+   `OfflineAudioContext` downmixes it to mono and resamples it to 48 kHz.
+3. A module Web Worker runs the engine, showing progress and speed (x realtime).
+4. Compare the original (A, the 48 kHz mono signal the engine saw) with the
+   enhanced output (B) using an A/B switch that keeps the position, and
+   download the result as a 16-bit 48 kHz mono WAV.
+
+Serve the directory that contains `dist/`, `lib/` and `demo/` (the extracted
+release archive, or `wasm/` after `make wasm`) and open `/demo/`:
+
+```bash
+cd wasm && python3 serve.py      # http://127.0.0.1:8000/demo/  (1-3 threads)
+cd wasm && python3 -m http.server 8000 --bind 127.0.0.1   # works, 1 thread only
+```
+
+The threaded build needs `SharedArrayBuffer`, which browsers only expose on
+cross-origin isolated pages. The server must send:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+`serve.py` sends these headers, plus `.mjs`/`.wasm` MIME types. On a plain server the
+demo detects the missing isolation and uses one thread. Static hosts that
+cannot set headers (for example GitHub Pages) therefore run single-threaded.
+
+### Node.js runner
+
+```bash
+node wasm/node/run.mjs in.s16 out.s16 weights/undeafen3_fp32.bin [--threads 1|2|3] \
+     [--block 64] [--atten-db 100] [--chunk SAMPLES] [--float]
+node wasm/node/compare.mjs native.s16 out.s16      # length, identical samples, corr, SNR
+make wasm-test                                     # parity test vs build/undeafen3
+```
+
+`run.mjs` uses the CLI's raw format (headerless s16le, 48 kHz mono), so its
+output can be compared directly with `build/undeafen3 --threads 1`.
+
+### WebAssembly performance
+
+Measured on a 120 s clip on an **AMD Ryzen 9 9950X** in Node.js 24 (V8) and
+headless Chromium 156. All runs were restricted to four SMT hardware threads
+(`taskset -c 28-31`) while an unrelated heavy job used the paired physical cores. Absolute
+numbers are therefore lower than on an idle machine (compare the native
+single-file 413.9x above), but all rows were measured back to back
+under the same conditions (native and Node.js: median of three runs; Chromium:
+mean of two). Native rows are the CLI `x=` figure; Node rows include
+reading the file, compiling the module and loading the weights; Chromium rows
+are the demo's processing time (decoding excluded).
+
+| Build | 1 thread | 2 threads | 3 threads |
+|---|---|---|---|
+| native, `-march=native` (AVX-512 + FMA) | 80.2x | 111.6x | 167.9x |
+| native, `-march=x86-64-v3` (AVX2 + FMA, release binary) | 46.5x | 64.2x | 106.6x |
+| **WebAssembly SIMD128, Node.js 24** | **47.7x** | **60.8x** | **90.3x** |
+| **WebAssembly SIMD128, headless Chromium 156** | **48.1x** | | **96.5x** |
+
+On one thread the WebAssembly build matches the portable native AVX2 binary
+and reaches about 60% of the AVX-512 build; with three threads it reaches about
+85% and 55% of them. Peak heap is 64 MB single-threaded and 96 MB threaded.
+
+**Parity** (same 120 s clip, against native `--threads 1`): identical length
+(`N - 1440`), Pearson correlation 0.99999998 (SNR 74 dB), at most 1 LSB
+difference on 0.016% of samples. The two native builds differ from each other
+by a similar amount (kernel order). Output is not byte-identical to native
+because native uses fused multiply-add, but it is byte-identical across WASM thread
+counts, block sizes, chunked streaming and Int16 vs Float32 input.
+`--atten-db 12` gives correlation > 0.99999999. In the browser demo, Chromium
+converts 16-bit WAV samples to float asymmetrically (`/32767` for positive
+samples, `/32768` for negative ones), which shifts the result by up to 1 LSB
+(correlation 0.99999975).
+
+### Browser requirements
+
+- WebAssembly SIMD128 and module Web Workers: Chrome/Edge 91+, Firefox 114+,
+  Safari 16.4+.
+- Threads (2 or 3): additionally a cross-origin isolated page
+  (`SharedArrayBuffer`). The worker starts up to 3 extra pthread workers.
+- Tested in headless Chromium 156 (threaded and single-threaded) and Node.js
+  24. Firefox and Safari have not been tested.
+
+### WebAssembly limitations
+
+- The demo decodes the whole file in memory. Decoding goes through the
+  browser's `decodeAudioData`, so supported formats depend on the browser, and
+  a decoded hour of 48 kHz mono audio is about 0.7 GB per copy. Very long files
+  can exhaust tab memory. The API itself streams with `O(block)` memory, so
+  long-form use should feed `push()` from a streaming decoder.
+- The demo outputs 48 kHz 16-bit mono WAV only; there is no FLAC encoder or
+  resampler in the browser path.
+- No weights are distributed; users must load an exported weight file.
+- Results can differ from the CLI by 1 LSB because of FMA on native and
+  browser-specific float decoding; length and alignment are identical.
+- The heap is capped at 1 GB (the engine needs about 64-96 MB).
+- A relaxed-SIMD build (`f32x4.relaxed_madd`) was about 5% faster, but it is
+  not exact: whether the multiply-add is fused depends on the CPU, so output
+  could vary between machines. It is not shipped.
+
 ## Design notes and learnings
 
 The full optimization log, negative results and measurement lessons for both
@@ -430,8 +628,9 @@ spectrum with weight `10^(-db/20)`, matching upstream's limit behaviour.
 
 On x86-64 builds where the compiler enables AVX-512, the GRU recurrence uses a
 packed vertical GEMV; on macOS arm64, Accelerate's `cblas_sgemm`/`cblas_sgemv`
-are used when `USE_ACCELERATE` is defined. Other targets use portable
-register-tiled kernels. `--threads 2` and `--threads 3` change only the
+are used when `USE_ACCELERATE` is defined; WebAssembly builds (`-msimd128`)
+use SIMD128 GEMM tiles and the same packed GEMV layout. Other targets use
+portable register-tiled kernels. `--threads 2` and `--threads 3` change only the
 schedule, not the arithmetic order, so their output is byte-identical to
 `--threads 1`.
 
@@ -455,6 +654,12 @@ UNDEAFEN3_WEIGHTS=/path/to/undeafen3_fp32.bin bash tests/smoke.sh
 
 No weights or audio fixtures are committed; the test uses the exported weights
 you provide and `ffmpeg`'s built-in signal generators.
+
+`make wasm-test` (`tests/wasm.sh`, after `make` and `make wasm`) runs the
+WebAssembly build in Node.js on a generated 20-second clip and checks: length
+`N - 1440` and correlation >= 0.99999 against native `--threads 1` (also at
+`--atten-db 12`), byte-identical output for WASM `--threads 1/2/3`, and
+byte-identical output for chunked streaming, `--block 17` and Float32 input.
 
 ## Weight file format
 
@@ -488,6 +693,8 @@ third_party/pocketfft/          header-only pocketfft (BSD-3-Clause)
 scripts/export_weights.py       upstream DeepFilterNet3 -> DFN3RT01 exporter
 scripts/undeafen3.sh            one-file ffmpeg wrapper (FLAC/WAV)
 tests/smoke.sh                  tiny end-to-end checks
+tests/wasm.sh                   WebAssembly parity checks (Node.js)
+wasm/                           WebAssembly build, JS API, browser demo, Node runner
 ```
 
 Prebuilt binaries are distributed through GitHub Releases, not tracked in the
@@ -498,7 +705,9 @@ repository.
 - Runs DeepFilterNet3 only (48 kHz model; the raw interface requires 48 kHz
   mono input). Other DeepFilterNet generations and sample rates are not
   supported.
-- The engine is a process-level tool, not a library; there is no C API.
+- Natively the engine is a process-level tool, not a library; there is no
+  public C/C++ API. The WebAssembly build has a small JavaScript API (see
+  [WebAssembly limitations](#webassembly-limitations)).
 - RMS-silence skipping found in some upstream streaming paths is not modelled;
   with the stock model's default thresholds it does not trigger.
 - The build produces a native binary by default; use `ARCH_FLAGS` for a more
