@@ -9,17 +9,10 @@ runtime dependencies: the only external pieces are a C++17 compiler, the
 exported DeepFilterNet3 weight file, and `ffmpeg` for the convenience wrapper
 and batch mode.
 
-- Engine: single translation unit (`src/undeafen3.cpp`) plus the header-only
-  pocketfft FFT (`third_party/pocketfft/`).
-- Streaming: memory is `O(block)` plus the weight set, independent of audio
-  length.
-- Modes: raw stdin/stdout, a one-file `ffmpeg` wrapper (any input format ->
-  FLAC or WAV), and a multi-file factory mode that loads and shares the weights
-  once across worker threads.
-- Defaults: single file uses the 3-thread pipeline (`--threads 3`); factory
-  mode uses 8 streams x 2 threads (`--streams 8 --threads 2`). Both are the
-  fastest measured configurations and can be overridden on the command line.
-- Platform support: Linux x86-64 and macOS arm64 builds are described below.
+`undeafen3` is a very fast CPU implementation: in our measurements it runs at
+hundreds of times realtime for one file and well over a thousand times realtime
+for eight files at once, while using a fraction of the memory of the common
+runtimes (see [Performance](#performance) below).
 
 ## Performance
 
@@ -70,6 +63,21 @@ Pinning is a performance hint only; the same CPUs are not required. On other
 CPUs pick 4 hardware threads that share an L3 (one CCD/CCX) for single-file
 mode, and all physical cores (no SMT siblings) for factory mode. All thread
 counts produce byte-identical output, so `--threads 1` is a valid fallback.
+
+## Features
+
+- Engine: single translation unit (`src/undeafen3.cpp`) plus the header-only
+  pocketfft FFT (`third_party/pocketfft/`).
+- Streaming: memory is `O(block)` plus the weight set, independent of audio
+  length.
+- Modes: raw stdin/stdout, a one-file `ffmpeg` wrapper (any input format ->
+  FLAC or WAV), and a multi-file factory mode that loads and shares the weights
+  once across worker threads.
+- Defaults: single file uses the 3-thread pipeline (`--threads 3`); factory
+  mode uses 8 streams x 2 threads (`--streams 8 --threads 2`). Both are the
+  best-performing settings we measured and can be overridden on the command
+  line.
+- Platform support: Linux x86-64 and macOS arm64 builds are described below.
 
 ## Install from a release
 
@@ -275,6 +283,16 @@ Note: `UNDEAFEN3_PIN` is enabled by the *presence* of the variable; any value,
 including `0`, turns pinning on. Leave it unset to keep the process's normal
 CPU affinity.
 
+## Design notes and learnings
+
+The full optimization log, negative results and measurement lessons for both
+machines are in [LEARNINGS.md](LEARNINGS.md). In short: block-batched inference
+with an explicit streaming state, BN-folded stock FP32 weights, a packed
+AVX-512 GRU GEMV on x86-64 and Accelerate/AMX on Apple Silicon; three threads
+with a two-state pipeline for one file, and 8 shared-weight streams x 2 threads
+for batches; thread count never changes the arithmetic order, so output is
+byte-identical across settings.
+
 ## Processing details
 
 The engine evaluates the DeepFilterNet3 network over blocks of `T` hops (10 ms
@@ -355,6 +373,7 @@ one is missing or the wrong size.
 Makefile
 README.md
 LICENSE                         MIT license for this project
+LEARNINGS.md                    optimization log, negative results, measurement notes
 NOTICE                          DeepFilterNet and pocketfft attribution
 src/undeafen3.cpp               engine (single C++17 file)
 third_party/pocketfft/          header-only pocketfft (BSD-3-Clause)
