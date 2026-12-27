@@ -317,6 +317,46 @@ Multi-file throughput (factory-like):
   both L3s and the shared copy fits. The pool shares (it also saves about
   8.5 MB per file); separate workers remain a good choice up to one CCD.
 
+### WebAssembly: not done, and what is left
+
+Measured per machine (engine-only, 191 s clip): on the Ryzen 9950X WASM
+reaches 59% (1 thread), 75% (3 threads) and 79% (8 files) of native AVX-512;
+on the M4 Max 27%, 37% and 55% of native Accelerate (relaxed SIMD: 32%, 45%,
+65%). End to end on the 12 h test set the M4 Max reached 31% (8 files) and
+30% (1 file).
+
+- **Exhausted on Zen 5 / V8 (standard SIMD128):** the GEMMs run at about 92%
+  of the mul+add peak and the GRU recurrence is uop-bound (no load folding in
+  V8). Allocator, `-O2`/`-flto`, fixed memory, zero-copy heap views (glue is
+  0.3%) and a 4th pipeline thread were measured and gave nothing.
+- **Apple Silicon is not exhausted:**
+  - ARM-specific tiles. V8 has 32 vector registers on arm64, so larger GEMM
+    tiles and 4 GEMV row-blocks are possible. Never swept; likely +10-20%;
+    output byte-identical.
+  - Fewer end-to-end streams than cores, leaving room for `ffmpeg`. End to end
+    was 366x against 572x engine-only for 8 files.
+  - Relaxed SIMD as the default on ARM (+18-22%). Browsers have no reliable
+    CPU-architecture API, so this needs a load-time micro-benchmark, and the
+    output then depends on the machine (corr gate still passes).
+- **Other skipped knobs** (expected gain; parity):
+  - `--threads 2` GEMM row split: about +20% at 2 threads; byte-identical.
+  - Block-size sweep in WASM: ±5%; byte-identical.
+  - Optional private weight copies in the pool: +7% within one CCD, at the cost
+    of 8.5 MB per file; byte-identical.
+  - `wasm-opt -O4 --converge` on top of emcc's `-O3`: < 2%, not measured;
+    byte-identical.
+  - Firefox / Safari tile tuning: unknown, untested; byte-identical.
+  - Streaming decode of compressed formats (WebCodecs plus a demuxer): memory
+    only; no parity change.
+  - A COOP/COEP service-worker shim so static hosts get threads: 2.4x for those
+    users; byte-identical.
+  - Compiled-module caching: startup only.
+  - WebGPU: probably no gain. The GRU is a serial chain of 10 ms steps; only
+    the encoder GEMMs (about 35% of the time) could move, with a sync every
+    block. It would never be byte-identical.
+  - fp16 / int8 / pruning / silence skipping: excluded, because they change
+    the numerics.
+
 ## Ideas not tried yet
 
 - Metal offload of block-batched encoder GEMMs, one block ahead, with a parity

@@ -6,7 +6,17 @@ runtime dependencies.
 
 It also runs in web browsers and Node.js as WebAssembly, with a small
 JavaScript API and a static demo page; audio is processed on the device. See
-[WebAssembly / browser](#webassembly--browser).
+[WebAssembly / browser](#webassembly--browser). Compared with each machine's
+own native build:
+
+- **Apple M4 Max:** about 30% of native speed end to end on the full test set
+  below (36% for one file with the opt-in relaxed-SIMD build).
+- **AMD Ryzen 9 9950X:** 59% of native on one thread, 75% on three threads and
+  79% for 8 files at once, measured engine-only on a 191 s clip (no end-to-end
+  run on the test set).
+
+Output has the same length and parity as native
+([WebAssembly rows](#performance), [details](#webassembly-performance)).
 
 ## Performance
 
@@ -17,6 +27,15 @@ set is 8 speech recordings (1-2 hours each, 12.0 h total), 48 kHz mono in and
 24 kHz FLAC out, attenuation limit 100 dB. **Same as official** means identical
 output length and >= 0.99999 correlation with the official Rust CLI's streaming
 output; the official CLI on the Ryzen machine is the reference (`-`).
+
+**WebAssembly rows** run the same test set the same way (`ffmpeg` decode,
+engine, 24 kHz FLAC encode, whole process tree for RAM) with
+`wasm/bench/factory.mjs` in Node.js 24: 8 files = 8 worker threads with one
+engine thread each, 1 file = the 3-thread pipeline. Their parity was checked
+against native undeafen3 on every file (same length, correlation >= 0.99999998,
+SNR 100-104 dB), which itself matches the official CLI. The detailed
+WebAssembly numbers (1/3 threads, standard vs relaxed SIMD, Node vs Chrome) are
+in [WebAssembly performance](#webassembly-performance).
 
 ### AMD Ryzen 9 9950X (16 cores)
 
@@ -76,8 +95,23 @@ output; the official CLI on the Ryzen machine is the reference (`-`).
       <td align="right"><strong>188 MB</strong></td>
       <td align="center"><strong>yes</strong></td>
     </tr>
+    <tr>
+      <td align="left"><code>CPU</code> undeafen3 WebAssembly<br><small>Node.js 24, SIMD128</small></td>
+      <td align="right">not measured*</td>
+      <td align="right">—</td>
+      <td align="right">not measured*</td>
+      <td align="right">—</td>
+      <td align="center">yes</td>
+    </tr>
   </tbody>
 </table>
+
+\*The WebAssembly build was not run end to end on this test set on the Ryzen.
+Engine-only measurements on a 191 s clip (WASM at 59-79% of native undeafen3
+on this machine) are in [WebAssembly performance](#webassembly-performance).
+They are not scaled into this table: on the M4 Max the engine-only ratio
+(55% for 8 files) was much higher than the end-to-end one (31%), because the
+`ffmpeg` decoders and encoders compete with the engine for cores.
 
 ### Apple M4 Max (14 cores)
 
@@ -145,8 +179,31 @@ output; the official CLI on the Ryzen machine is the reference (`-`).
       <td align="right"><strong>135 MB</strong></td>
       <td align="center"><strong>yes</strong></td>
     </tr>
+    <tr>
+      <td align="left"><code>CPU</code> undeafen3 WebAssembly<br><small>Node.js 24, SIMD128</small></td>
+      <td align="right">366.3×</td>
+      <td align="right">1.25 GB</td>
+      <td align="right">168.7×</td>
+      <td align="right">274 MB</td>
+      <td align="center">yes</td>
+    </tr>
+    <tr>
+      <td align="left"><code>CPU</code> undeafen3 WebAssembly<br><small>Node.js 24, relaxed SIMD (opt-in)</small></td>
+      <td align="right">not measured*</td>
+      <td align="right">—</td>
+      <td align="right">200.9×</td>
+      <td align="right">276 MB</td>
+      <td align="center">yes</td>
+    </tr>
   </tbody>
 </table>
+
+The WebAssembly rows on the M4 Max were measured later than the native rows,
+with the fans held at a low fixed speed; native undeafen3 re-measured in that
+session gave 1188.5× (726 MB) and 558.5× (134 MB), matching the table. No
+thermal or performance warnings occurred. \*Relaxed SIMD on 8 files was not
+run: one run takes about 110 s, longer than the run limit used on that machine
+for this session.
 
 `CPU` / `GPU` marks the hardware an engine runs on; `GPU` includes engines
 that use the GPU together with the CPU (DeepFilterNet-mlx Hybrid). `undeafen3`
@@ -583,6 +640,45 @@ benchmark and profiling scripts are described in
 
 ### WebAssembly performance
 
+End-to-end numbers on the 12-hour test set, next to the native engines, are in
+the main [Performance](#performance) tables. The tables here isolate the engine:
+one 191 s input already decoded to 48 kHz mono s16, processing time only (no
+`ffmpeg`), each machine compared with **its own** native build. The two
+machines used different clips (Ryzen: a speech recording; M4 Max: a synthetic
+tone-plus-noise clip of the same length), so compare across rows, not across
+machines. Percentages are of that machine's native `undeafen3` with the same
+thread count; "8 files" is 8 independent streams at 1 thread each (native: 8
+processes).
+
+**AMD Ryzen 9 9950X** (idle; Node.js 24, Chromium 156; 1 file on 4 CPUs of
+one CCD, 8 files on the 8 cores of one CCD; median of 3)
+
+| Engine | 1 thread | 3 threads | 8 files |
+|---|---|---|---|
+| native, `-march=native` (AVX-512 + FMA) | 172.7x | 324.8x | 829.6x |
+| native, `-march=x86-64-v3` (release binary) | 105.9x | 248.1x | not measured |
+| WASM standard, Node.js | 101.7x (59%) | 243.5x (75%) | 651.6x (79%); pool 621.5x (75%) |
+| WASM standard, Chromium | 101.4x (59%) | 240.5x (74%) | 651.9x (79%) |
+| WASM relaxed SIMD, Node.js | 96.4x (56%) | 235.5x (73%) | not measured |
+
+**Apple M4 Max** (Node.js 24, headless Chrome 159, no pinning; median of 3;
+no thermal warnings, sensor maximum 56 °C)
+
+| Engine | 1 thread | 3 threads | 8 files |
+|---|---|---|---|
+| native, `-mcpu=apple-m1` (Accelerate, release binary) | 298.0x | 531.2x | 1033.2x |
+| WASM standard, Node.js | 79.5x (27%) | 195.7x (37%) | 572.3x (55%); pool 573.4x (55%) |
+| WASM standard, Chrome | 77.8x (26%) | 196.3x (37%) | not measured |
+| WASM relaxed SIMD, Node.js | 93.9x (32%) | 238.1x (45%) | 675.0x (65%); pool 678.8x (66%) |
+| WASM relaxed SIMD, Chrome | 93.8x (31%) | not measured | not measured |
+
+The gap is larger on the Mac because native undeafen3 there uses Accelerate's
+AMX matrix units, which WebAssembly cannot reach; relaxed SIMD (fused
+multiply-add) helps on Apple Silicon and is slightly slower on Zen 5. In both
+browsers the output was byte-identical to Node's.
+
+#### Ryzen details
+
 Measured in **Node.js 24 and headless Chromium 156 on an AMD Ryzen 9 9950X,
 idle**, on a 191 s speech recording (48 kHz mono s16), with
 `wasm/bench/run-all.sh` (median of 3 runs). Single-file runs are pinned to 4
@@ -631,8 +727,8 @@ chunk after the first with 2 s of discarded lead-in.
   multiply-add as a load, a multiply and an add, with a peak of 8 MACs per
   cycle against 32 with AVX-512 FMA (details and a per-section profile in
   [LEARNINGS.md](LEARNINGS.md#webassembly-v030-profiling-and-optimisation)).
-- **Relaxed SIMD** is slower on this Zen 5 CPU but 19-22% faster on an Apple
-  M4 Max (Node.js, 1 thread 79x -> 94x, 3 threads 194x -> 237x).
+- **Relaxed SIMD** is slower on this Zen 5 CPU but 18-22% faster on an Apple
+  M4 Max (see the M4 Max table above).
 - **Memory:** engine heap 64 MB (1 thread) or 96 MB (threads), constant for any
   file length; a streamed 34-minute file ran at 249x (3 threads) with 199 MB
   process RSS in Node, and at 233x through the browser demo. A pool of 8 files
