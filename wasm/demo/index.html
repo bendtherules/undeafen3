@@ -34,13 +34,30 @@
         <input type="number" id="atten" value="100" min="0" max="100" step="1">
         <small>100 = full model output; 6–12 = gentler</small>
       </label>
-      <label>Threads
+      <label>Threads per file
         <select id="threads">
           <option value="1">1</option>
           <option value="2">2</option>
           <option value="3">3</option>
         </select>
         <small id="threads-note"></small>
+      </label>
+      <label>Files at once
+        <select id="parallel">
+          <option value="auto">auto</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="4">4</option>
+          <option value="8">8</option>
+        </select>
+        <small>several files share one copy of the weights; 1 thread each</small>
+      </label>
+      <label>SIMD
+        <select id="simd">
+          <option value="standard">standard</option>
+          <option value="relaxed">relaxed (FMA)</option>
+        </select>
+        <small id="simd-note">relaxed: faster on Apple Silicon; output may differ by CPU</small>
       </label>
       <label>Block (hops)
         <input type="number" id="block" value="64" min="1" max="512" step="1">
@@ -51,19 +68,21 @@
 
   <section class="card" id="step-audio">
     <h2><span class="n">3</span> Audio</h2>
-    <p>Any format your browser can decode. It is downmixed to mono and
-    resampled to 48 kHz before processing.</p>
+    <p>One or more files. WAV files are read and resampled in chunks, so
+    they can be hours long; other formats are decoded by the browser in one
+    piece (that needs memory for the whole decoded file). Everything is
+    downmixed to mono and resampled to 48 kHz.</p>
     <label class="file">
-      <input type="file" id="audio-file" accept="audio/*,video/*" disabled>
-      <span>Choose audio file…</span>
+      <input type="file" id="audio-file" accept="audio/*,video/*" multiple disabled>
+      <span>Choose audio file(s)…</span>
     </label>
-    <div class="progress" hidden id="progress"><div id="bar"></div></div>
     <p class="status" id="audio-status"></p>
-    <dl class="stats" id="stats" hidden></dl>
+    <ul class="jobs" id="jobs"></ul>
   </section>
 
   <section class="card" id="step-result" hidden>
-    <h2><span class="n">4</span> Result</h2>
+    <h2><span class="n">4</span> Listen</h2>
+    <p class="status" id="ab-name"></p>
     <div class="ab">
       <div>
         <h3>A · original <small>(48 kHz mono)</small></h3>
@@ -76,7 +95,6 @@
     </div>
     <div class="actions">
       <button id="ab-toggle" type="button">Play A/B (switch at same position)</button>
-      <a id="download" class="button" download>Download enhanced WAV (16-bit, 48 kHz)</a>
     </div>
   </section>
 

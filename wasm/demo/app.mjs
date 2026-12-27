@@ -1,25 +1,32 @@
-// undeafen3 browser demo (page side). Decodes audio with WebAudio, runs the
-// engine in a module Web Worker (worker.mjs) and offers A/B playback and a
-// 16-bit WAV download. No build step; serve the release directory statically.
-import { encodeWav16, floatToInt16 } from '../lib/wav.mjs';
-import { threadsSupported } from '../lib/undeafen3.mjs';
+// undeafen3 browser demo (page side). Streams audio files to an engine pool in
+// a module Web Worker (worker.mjs), shows live speed, and offers A/B playback
+// and 16-bit WAV downloads. No build step; serve the release directory
+// statically (with COOP/COEP headers for threads, see serve.py).
+//
+// Memory stays bounded for long WAV files: they are read, downmixed and
+// resampled 10 s at a time (lib/audio.mjs), at most one chunk per file is in
+// the worker, and results are kept as Blob parts (which browsers may page to
+// disk) rather than one big array. Other formats go through decodeAudioData,
+// which needs the whole decoded file in memory.
+import { floatToInt16, wavHeader16 } from '../lib/wav.mjs';
+import { threadsSupported, relaxedSimdSupported, outputLength } from '../lib/undeafen3.mjs';
+import { probeWav, readWavMono48k, resampledLength } from '../lib/audio.mjs';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
   weightsFile: $('weights-file'), weightsStatus: $('weights-status'),
   atten: $('atten'), threads: $('threads'), threadsNote: $('threads-note'), block: $('block'),
-  audioFile: $('audio-file'), audioStatus: $('audio-status'),
-  progress: $('progress'), bar: $('bar'), stats: $('stats'),
-  result: $('step-result'), a: $('player-a'), b: $('player-b'),
-  abToggle: $('ab-toggle'), download: $('download'),
+  parallel: $('parallel'), simd: $('simd'), simdNote: $('simd-note'),
+  audioFile: $('audio-file'), audioStatus: $('audio-status'), jobs: $('jobs'),
+  result: $('step-result'), abName: $('ab-name'), a: $('player-a'), b: $('player-b'), abToggle: $('ab-toggle'),
 };
+const CHUNK = 480000;  // 10 s at 48 kHz: one worker message
 
 const worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
 let weights = null;        // ArrayBuffer of the DFN3RT01 file
-let engineKey = '';        // options the worker's engine was created with
-let ready = null;          // Promise resolved when the worker engine is ready
-let pending = new Map();   // id -> { resolve, reject, onProgress }
-let nextId = 1;
+let engineKey = '';        // options the worker's pool was created with
+let ready = null;          // { promise, settle } for the current init
+const waiters = new Map(); // slot -> resolve(output) for the chunk in flight
 let urls = [];             // object URLs to revoke on the next run
 
 // ------------------------------------------------------------------ setup
@@ -29,8 +36,13 @@ if (mt) {
   ui.threadsNote.textContent = 'cross-origin isolated: threads available';
 } else {
   for (const o of ui.threads.options) if (o.value !== '1') o.disabled = true;
+  for (const o of ui.parallel.options) if (o.value !== 'auto' && o.value !== '1') o.disabled = true;
   ui.threads.value = '1';
   ui.threadsNote.textContent = 'threads need COOP/COEP headers (see README)';
+}
+if (!relaxedSimdSupported()) {
+  ui.simd.options[1].disabled = true;
+  ui.simdNote.textContent = 'relaxed SIMD is not available in this browser';
 }
 
 function setStatus(el, text, kind = '') {
@@ -40,33 +52,37 @@ function setStatus(el, text, kind = '') {
 
 worker.onmessage = (ev) => {
   const m = ev.data;
-  if (m.type === 'ready' || (m.type === 'error' && m.id === undefined)) {
-    const r = ready;
-    if (r && r.settle) r.settle(m);
+  if (m.type === 'ready' || (m.type === 'error' && m.slot === undefined)) {
+    if (ready) ready.settle(m);
     return;
   }
-  const p = pending.get(m.id);
-  if (!p) return;
-  if (m.type === 'progress') p.onProgress(m);
-  else if (m.type === 'done') { pending.delete(m.id); p.resolve(m); }
-  else if (m.type === 'error') { pending.delete(m.id); p.reject(new Error(m.message)); }
+  const w = waiters.get(m.slot);
+  if (!w) return;
+  waiters.delete(m.slot);
+  if (m.type === 'out') w.resolve(m.output);
+  else w.reject(new Error(m.message));
 };
 worker.onerror = (ev) => {
   setStatus(ui.audioStatus, `Worker failed to start: ${ev.message || 'unknown error'}`, 'err');
 };
 
-/** Current engine options from the form. */
-function options() {
+/** Pool options for `nfiles` files from the form. */
+function options(nfiles) {
+  const cores = navigator.hardwareConcurrency || 4;
+  let streams = ui.parallel.value === 'auto' ? Math.min(nfiles, Math.max(1, cores - 1), 8) : Number(ui.parallel.value);
+  if (!mt) streams = 1;
+  streams = Math.max(1, Math.min(streams, nfiles));
   return {
+    streams,
+    threads: streams > 1 ? 1 : Number(ui.threads.value) || 1,
     attenDb: Math.min(100, Math.max(0, Number(ui.atten.value) || 0)),
-    threads: Number(ui.threads.value) || 1,
     block: Math.max(1, Math.min(512, Number(ui.block.value) | 0 || 64)),
+    simd: ui.simd.value,
   };
 }
 
-/** (Re)create the worker's engine if the weights or options changed. */
-function ensureEngine() {
-  const o = options();
+/** (Re)create the worker's pool if the weights or options changed. */
+function ensureEngine(o) {
   const key = JSON.stringify(o);
   if (ready && key === engineKey) return ready.promise;
   engineKey = key;
@@ -75,8 +91,7 @@ function ensureEngine() {
     settle = (m) => (m.type === 'ready' ? resolve(m) : reject(new Error(m.message)));
   });
   ready = { promise, settle };
-  // Send a copy so the page keeps its weights for later re-initialisation.
-  const w = weights.slice(0);
+  const w = weights.slice(0);  // the page keeps its copy for re-initialisation
   worker.postMessage({ type: 'init', weights: w, ...o }, [w]);
   promise.catch(() => { engineKey = ''; ready = null; });
   return promise;
@@ -93,10 +108,10 @@ async function setWeights(buf, label) {
   ready = null;
   setStatus(ui.weightsStatus, `Loading ${label} (${(buf.byteLength / 1e6).toFixed(1)} MB)…`);
   try {
-    const m = await ensureEngine();
+    const m = await ensureEngine(options(1));
     setStatus(ui.weightsStatus,
       `Loaded ${label}: ${(buf.byteLength / 1e6).toFixed(1)} MB, engine ready in ${m.loadMs.toFixed(0)} ms ` +
-      `(${m.threads} thread${m.threads > 1 ? 's' : ''}).`, 'ok');
+      `(${m.threads} thread${m.threads > 1 ? 's' : ''}, ${m.simd} SIMD).`, 'ok');
     ui.audioFile.disabled = false;
   } catch (err) {
     weights = null;
@@ -122,9 +137,9 @@ if (qp) {
 
 // ------------------------------------------------------------------ audio
 /**
- * Decode any browser-supported file to 48 kHz mono Float32.
- * decodeAudioData on a 48 kHz context resamples; an OfflineAudioContext
- * with one output channel downmixes (speaker rules: stereo -> (L+R)/2).
+ * Decode a non-WAV file to 48 kHz mono Float32 in one piece. decodeAudioData
+ * on a 48 kHz context resamples; an OfflineAudioContext with one output
+ * channel downmixes (speaker rules: stereo -> (L+R)/2).
  */
 async function decodeToMono48k(arrayBuffer) {
   const probe = new OfflineAudioContext(1, 1, 48000);
@@ -140,81 +155,169 @@ async function decodeToMono48k(arrayBuffer) {
   return r.getChannelData(0);
 }
 
-function runEngine(samples, onProgress) {
-  const id = nextId++;
+/**
+ * A file as 48 kHz mono chunks: { total (samples), streamed, chunks (async
+ * iterator of Int16Array | Float32Array, each <= 10 s, freshly allocated) }.
+ */
+async function openSource(file) {
+  const h = await probeWav(file);
+  if (h) {
+    const frames = Math.floor(h.dataBytes / ((h.bits / 8) * h.channels));
+    return { total: resampledLength(frames, h.rate), streamed: true, chunks: readWavMono48k(file, { chunk: CHUNK }) };
+  }
+  const mono = await decodeToMono48k(await file.arrayBuffer());
+  async function* gen() {
+    for (let i = 0; i < mono.length; i += CHUNK) yield mono.slice(i, i + CHUNK);
+  }
+  return { total: mono.length, streamed: false, chunks: gen() };
+}
+
+/** Int16 chunks collected as Blob parts, folded into a Blob every ~32 MB. */
+class Int16Parts {
+  constructor() { this.blobs = []; this.cur = []; this.curBytes = 0; this.n = 0; }
+  add(x) {
+    this.cur.push(x);
+    this.n += x.length;
+    this.curBytes += x.byteLength;
+    if (this.curBytes > 32 << 20) { this.blobs.push(new Blob(this.cur)); this.cur = []; this.curBytes = 0; }
+  }
+  /** A 48 kHz mono 16-bit WAV of everything added. */
+  wav() { return new Blob([wavHeader16(this.n), ...this.blobs, ...this.cur], { type: 'audio/wav' }); }
+}
+
+/** Send one message for `slot` and resolve with the worker's output for it. */
+function request(slot, msg, transfer = []) {
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject, onProgress });
-    worker.postMessage({ type: 'process', id, samples }, [samples.buffer]);
+    waiters.set(slot, { resolve, reject });
+    worker.postMessage({ slot, ...msg }, transfer);
   });
 }
 
-function showStats(rows) {
-  ui.stats.replaceChildren();
-  for (const [k, v] of rows) {
-    const dt = document.createElement('dt'); dt.textContent = k;
-    const dd = document.createElement('dd'); dd.textContent = v;
-    ui.stats.append(dt, dd);
-  }
-  ui.stats.hidden = false;
+const fmtTime = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
+  : s >= 60 ? `${Math.floor(s / 60)} min ${(s % 60).toFixed(0)} s` : `${s.toFixed(1)} s`);
+
+/** One row in the jobs list. */
+function jobRow(file) {
+  const li = document.createElement('li');
+  li.innerHTML = '<div class="job-head"><span class="job-name"></span><span class="job-info"></span></div>' +
+    '<div class="progress"><div></div></div><div class="job-actions"></div>';
+  li.querySelector('.job-name').textContent = file.name;
+  ui.jobs.append(li);
+  return {
+    info: (t) => { li.querySelector('.job-info').textContent = t; },
+    bar: (f) => { li.querySelector('.progress div').style.width = `${(100 * f).toFixed(1)}%`; },
+    actions: li.querySelector('.job-actions'),
+    li,
+  };
 }
 
-const fmtTime = (s) => (s >= 60 ? `${Math.floor(s / 60)} min ${(s % 60).toFixed(0)} s` : `${s.toFixed(1)} s`);
+/**
+ * Process one file on pool slot `slot`, streaming it chunk by chunk (the next
+ * chunk is read while the current one is processed). `stats` accumulates the
+ * audio seconds done over all files for the aggregate speed.
+ */
+async function runJob(file, slot, row, stats) {
+  row.info('reading…');
+  const src = await openSource(file);
+  const it = src.chunks[Symbol.asyncIterator]();
+  const A = new Int16Parts(), B = new Int16Parts();
+  const t0 = performance.now();
+  let fed = 0;
+  worker.postMessage({ type: 'start', slot });  // no reply; messages stay in order
+  let next = it.next();
+  for (;;) {
+    const { value, done } = await next;
+    if (done) break;
+    next = it.next();  // read ahead while this chunk is processed
+    A.add(value instanceof Int16Array ? value.slice() : floatToInt16(value));
+    const n = value.length;  // the buffer is transferred to the worker below
+    fed += n;
+    const out = await request(slot, { type: 'chunk', samples: value }, [value.buffer]);
+    B.add(out);
+    stats.done += n;
+    const secs = (performance.now() - t0) / 1000;
+    row.bar(src.total ? Math.min(1, fed / src.total) : 0);
+    row.info(`${fmtTime(fed / 48000)} · ${(fed / 48000 / secs).toFixed(1)}× realtime`);
+    stats.update();
+  }
+  B.add(await request(slot, { type: 'end' }));
+  const secs = (performance.now() - t0) / 1000;
+  if (B.n !== outputLength(fed)) throw new Error(`internal: output length ${B.n} != ${outputLength(fed)}`);
+  row.bar(1);
+  row.info(`${fmtTime(fed / 48000)} in ${secs.toFixed(1)} s · ${(fed / 48000 / secs).toFixed(1)}× realtime` +
+    (src.streamed ? '' : ' (decoded in one piece)'));
+  const aUrl = URL.createObjectURL(A.wav());
+  const bUrl = URL.createObjectURL(B.wav());
+  urls.push(aUrl, bUrl);
+  const dl = document.createElement('a');
+  dl.className = 'button';
+  dl.href = bUrl;
+  dl.download = file.name.replace(/\.[^.]+$/, '') + '-undeafen3.wav';
+  dl.textContent = 'Download WAV';
+  const ab = document.createElement('button');
+  ab.type = 'button';
+  ab.textContent = 'Listen A/B';
+  ab.addEventListener('click', () => showAB(file.name, aUrl, bUrl));
+  row.actions.append(ab, dl);
+  return { aUrl, bUrl };
+}
+
+function showAB(name, aUrl, bUrl) {
+  ui.a.src = aUrl;
+  ui.b.src = bUrl;
+  ui.abName.textContent = name;
+  ui.result.hidden = false;
+}
 
 ui.audioFile.addEventListener('change', async () => {
-  const f = ui.audioFile.files[0];
-  if (!f || !weights) return;
+  const files = [...ui.audioFile.files];
+  if (!files.length || !weights) return;
   ui.audioFile.disabled = true;
+  ui.jobs.replaceChildren();
   ui.result.hidden = true;
-  ui.stats.hidden = true;
   for (const u of urls) URL.revokeObjectURL(u);
   urls = [];
   try {
-    setStatus(ui.audioStatus, `Decoding ${f.name}…`);
+    const o = options(files.length);
+    setStatus(ui.audioStatus, 'Starting engine…');
+    const eng = await ensureEngine(o);
     const t0 = performance.now();
-    const mono = await decodeToMono48k(await f.arrayBuffer());
-    const decodeMs = performance.now() - t0;
-    const seconds = mono.length / 48000;
-    // A: the exact 48 kHz mono signal the engine sees, for aligned A/B.
-    const aUrl = URL.createObjectURL(new Blob([encodeWav16(floatToInt16(mono))], { type: 'audio/wav' }));
-    urls.push(aUrl);
-    const eng = await ensureEngine();
-    ui.progress.hidden = false;
-    ui.bar.style.width = '0%';
-    const samples = new Float32Array(mono);  // copy: transferred to the worker
-    const res = await runEngine(samples, (m) => {
-      const frac = m.done / m.total;
-      ui.bar.style.width = `${(100 * frac).toFixed(1)}%`;
-      const x = (m.done / 48000) / (m.elapsedMs / 1000);
-      setStatus(ui.audioStatus, `Processing… ${(100 * frac).toFixed(0)}% · ${x.toFixed(1)}× realtime`);
-    });
-    const x = seconds / (res.elapsedMs / 1000);
-    setStatus(ui.audioStatus, `Done: ${f.name}`, 'ok');
-    showStats([
-      ['Duration', fmtTime(seconds)],
-      ['Processing', `${(res.elapsedMs / 1000).toFixed(2)} s`],
-      ['Speed', `${x.toFixed(1)}× realtime`],
-      ['Decode + resample', `${(decodeMs / 1000).toFixed(2)} s (browser)`],
-      ['Threads', String(eng.threads)],
-      ['Output', `${res.output.length} samples, 48 kHz mono 16-bit`],
-    ]);
-    const bUrl = URL.createObjectURL(new Blob([encodeWav16(res.output)], { type: 'audio/wav' }));
-    urls.push(bUrl);
-    ui.a.src = aUrl;
-    ui.b.src = bUrl;
-    ui.download.href = bUrl;
-    ui.download.download = f.name.replace(/\.[^.]+$/, '') + '-undeafen3.wav';
-    ui.result.hidden = false;
+    const stats = {
+      done: 0,
+      update() {
+        const secs = (performance.now() - t0) / 1000;
+        setStatus(ui.audioStatus, `${files.length > 1 ? `${eng.streams} files at once · ` : ''}` +
+          `${eng.threads} thread${eng.threads > 1 ? 's' : ''} per file · ${eng.simd} SIMD · ` +
+          `${(this.done / 48000 / secs).toFixed(1)}× realtime overall`);
+      },
+    };
+    const rows = files.map(jobRow);
+    let nextFile = 0;
+    let first = null;
+    // One lane per pool slot, each taking the next file when it finishes.
+    const lane = async (slot) => {
+      while (nextFile < files.length) {
+        const i = nextFile++;
+        try {
+          const r = await runJob(files[i], slot, rows[i], stats);
+          if (!first) { first = r; showAB(files[i].name, r.aUrl, r.bUrl); }
+        } catch (err) {
+          rows[i].info(`failed: ${err.message}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: eng.streams }, (_, s) => lane(s)));
+    const secs = (performance.now() - t0) / 1000;
+    setStatus(ui.audioStatus, `Done: ${files.length} file${files.length > 1 ? 's' : ''}, ` +
+      `${fmtTime(stats.done / 48000)} of audio in ${secs.toFixed(1)} s ` +
+      `(${(stats.done / 48000 / secs).toFixed(1)}× realtime overall).`, 'ok');
   } catch (err) {
     setStatus(ui.audioStatus, `Failed: ${err.message}`, 'err');
   } finally {
-    ui.progress.hidden = true;
     ui.audioFile.disabled = !weights;
     ui.audioFile.value = '';
   }
 });
-
-// Option changes apply on the next run: ensureEngine() compares them with the
-// options the worker's engine was created with and re-creates it if needed.
 
 // ------------------------------------------------------------------ A/B
 ui.abToggle.addEventListener('click', () => {

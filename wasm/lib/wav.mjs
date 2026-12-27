@@ -27,6 +27,29 @@ export function encodeWav16(samples, rate = 48000) {
 }
 
 /**
+ * Just the 44-byte header of a mono 16-bit WAV with `n` samples, for building
+ * a long WAV from chunks: new Blob([wavHeader16(n), ...int16Chunks]).
+ * (Int16Array chunks are in the platform's byte order, little-endian in
+ * every current browser.)
+ * @param {number} n  number of samples
+ * @param {number} [rate=48000]
+ * @returns {Uint8Array}
+ * Example: wavHeader16(48000).length === 44
+ */
+export function wavHeader16(n, rate = 48000) {
+  const data = n * 2;
+  const v = new DataView(new ArrayBuffer(44));
+  const tag = (o, s) => { for (let i = 0; i < 4; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  tag(0, 'RIFF'); v.setUint32(4, 36 + data, true); tag(8, 'WAVE');
+  tag(12, 'fmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  tag(36, 'data'); v.setUint32(40, data, true);
+  return new Uint8Array(v.buffer);
+}
+
+/**
  * WebAudio float samples in [-1, 1] to Int16 (round to nearest, saturating),
  * used to play back the original in the same format as the enhanced output.
  * Scales negatives by 32768 and positives by 32767, the inverse of Chrome's

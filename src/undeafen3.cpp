@@ -67,6 +67,18 @@
 #endif
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
+/**
+ * acc + a * b for the hand-written WebAssembly kernels. Default: a rounded
+ * multiply then a rounded add (deterministic everywhere). With
+ * -mrelaxed-simd (the opt-in "relaxed" build) it is f32x4.relaxed_madd, which
+ * engines run as a fused multiply-add on CPUs that have one and as
+ * multiply + add otherwise, so that build's output can differ by CPU.
+ */
+#if defined(__wasm_relaxed_simd__)
+#define WMADD(acc, a, b) wasm_f32x4_relaxed_madd((a), (b), (acc))
+#else
+#define WMADD(acc, a, b) wasm_f32x4_add((acc), wasm_f32x4_mul((a), (b)))
+#endif
 #endif
 
 #include "pocketfft_hdronly.hpp"
@@ -233,6 +245,8 @@ static void gemm_generic(int M, int N, int K, const float* X, int ldx, const flo
  * than 8-9 (2x16 was fastest in Node on a Ryzen 9950X). Each output is still
  * init + sum over k in order, one rounded multiply then one rounded add per
  * term (wasm has no FMA), i.e. the same arithmetic as the scalar tiles.
+ * Unrolling k (2x or 4x) or fixing ldw at compile time did not help in V8:
+ * unrolled tiles spilled and were 25-75% slower.
  */
 template <int R, int V>
 static inline void wasm_tile(int K, const float* X, int ldx, const float* W, int ldw, float* Y, int ldy,
@@ -246,7 +260,7 @@ static inline void wasm_tile(int K, const float* X, int ldx, const float* W, int
     for (int v = 0; v < V; v++) w[v] = wasm_v128_load(W + (size_t)k * ldw + 4 * v);
     for (int r = 0; r < R; r++) {
       const v128_t x = wasm_v128_load32_splat(X + (size_t)r * ldx + k);
-      for (int v = 0; v < V; v++) a[r][v] = wasm_f32x4_add(a[r][v], wasm_f32x4_mul(x, w[v]));
+      for (int v = 0; v < V; v++) a[r][v] = WMADD(a[r][v], x, w[v]);
     }
   }
   for (int r = 0; r < R; r++)
@@ -396,6 +410,8 @@ struct GLinear {
   }
   /** Use `o`'s weights (factory mode: one copy shared by all streams). */
   void share(const GLinear& o) { w = o.w; own.clear(); own.shrink_to_fit(); }
+  /** Uninitialised layer -> same shape as `o`, using `o`'s weights (no copy is made). */
+  void view(const GLinear& o) { G = o.G; I = o.I; H = o.H; share(o); }
   void fwd(int T, const float* X, int ldx, float* Y, int ldy, bool acc = false) const {
     const int wi = I / G, wh = H / G;
     for (int g = 0; g < G; g++)
@@ -415,6 +431,10 @@ struct GRULayer {
   // no per-row horizontal reductions. Same values, different memory order.
   std::vector<float> own_whh_p;
   const float* whh_p = nullptr;
+#if defined(__wasm_simd128__)
+  std::vector<float> own_wih_p;  // W_ih^T in 16-column strips (WebAssembly in_proj)
+  const float* wih_p = nullptr;
+#endif
   void init(const Weights& ws, const std::string& p) {
     own_wih_t = transpose(ws.get(p + ".weight_ih", 768 * 256), 768, 256);
     own_whh = ws.get(p + ".weight_hh", 768 * 256);
@@ -427,11 +447,29 @@ struct GRULayer {
           own_whh_p[((size_t)jb * 256 + k) * 16 + r] = own_whh[(size_t)(jb * 16 + r) * 256 + k];
     wih_t = own_wih_t.data(); whh = own_whh.data(); bih = own_bih.data(); bhh = own_bhh.data();
     whh_p = own_whh_p.data();
+#if defined(__wasm_simd128__)
+    // W_ih^T as 48 contiguous 16-column strips [48][256 k][16]: the K-major
+    // [256][768] matrix has a 3 KB row stride, so a strip's 256 rows fall into
+    // only 4 L1 sets and every tile pass reloaded them from L2. Same values.
+    own_wih_p.resize(768 * 256);
+    for (int s = 0; s < 48; s++)
+      for (int k = 0; k < 256; k++)
+        for (int j = 0; j < 16; j++)
+          own_wih_p[((size_t)s * 256 + k) * 16 + j] = own_wih_t[(size_t)k * 768 + s * 16 + j];
+    wih_p = own_wih_p.data();
+    // The WebAssembly kernels read only the packed copies (wih_p, whh_p).
+    own_wih_t = {}; own_whh = {};
+    wih_t = nullptr; whh = nullptr;
+#endif
   }
   /** Use `o`'s weights (factory mode). */
   void share(const GRULayer& o) {
     wih_t = o.wih_t; whh = o.whh; bih = o.bih; bhh = o.bhh; whh_p = o.whh_p;
     own_wih_t = {}; own_whh = {}; own_bih = {}; own_bhh = {}; own_whh_p = {};
+#if defined(__wasm_simd128__)
+    wih_p = o.wih_p;
+    own_wih_p = {};
+#endif
   }
   /** X [T][256] -> Y [T][256], h [256] carried; gi is [T][768] scratch. */
   void fwd(int T, const float* X, float* Y, float* h, float* gi) const {
@@ -442,7 +480,15 @@ struct GRULayer {
   }
   /** Batched input projection gi = X * W_ih^T for all T frames (no bias). */
   void in_proj(int T, const float* X, float* gi) const {
+#if defined(__wasm_simd128__)
+    // Same tiles and k order as gemm() (768 = 48 x 16, no tails), reading the
+    // strip-packed copy of W_ih^T.
+    static_assert(4 * WASM_GEMM_V == 16, "in_proj strips assume 16-wide main tiles");
+    for (int s = 0; s < 48; s++)
+      wasm_strip<WASM_GEMM_R, WASM_GEMM_V>(T, 256, X, 256, wih_p + (size_t)s * 256 * 16, 16, gi + s * 16, 768, false);
+#else
     gemm(T, 768, 256, X, 256, wih_t, 768, gi, 768, false);
+#endif
   }
   /** Sequential recurrence over T steps for one stream (gi from in_proj). */
   void rec(int T, const float* gi, float* Y, float* h) const {
@@ -474,20 +520,32 @@ struct GRULayer {
         // (32 outputs, 8 v128 accumulators) per pass over k, bias as init,
         // broadcast h[k]; per output the same order as the AVX-512 path
         // (b + w0*h0 + w1*h1 + ...), with separate multiply and add.
-        for (int jb = 0; jb < 48; jb += 2) {
+#ifndef WASM_GEMV_RB
+#define WASM_GEMV_RB 2
+#endif
+        constexpr int RB = WASM_GEMV_RB;
+        static_assert(48 % RB == 0, "row blocks");
+        for (int jb = 0; jb < 48; jb += RB) {
           const float* w = whh_p + (size_t)jb * 256 * 16;
-          v128_t a[8];
-          for (int r = 0; r < 8; r++) a[r] = wasm_v128_load(bhh + jb * 16 + 4 * r);
-          for (int k = 0; k < 256; k++) {
-            const v128_t hb = wasm_f32x4_splat(h[k]);
-            const float* w0 = w + k * 16;
-            const float* w1 = w0 + 4096;
-            for (int r = 0; r < 4; r++) {
-              a[r] = wasm_f32x4_add(a[r], wasm_f32x4_mul(wasm_v128_load(w0 + 4 * r), hb));
-              a[4 + r] = wasm_f32x4_add(a[4 + r], wasm_f32x4_mul(wasm_v128_load(w1 + 4 * r), hb));
+          v128_t a[RB * 4];
+          for (int r = 0; r < RB * 4; r++) a[r] = wasm_v128_load(bhh + jb * 16 + 4 * r);
+#ifndef WASM_GEMV_UNROLL
+#define WASM_GEMV_UNROLL 4
+#endif
+          // Unrolled over k so the engine addresses the unrolled steps with
+          // constant offsets from one pointer (fewer integer uops per step);
+          // each accumulator still sees k = 0, 1, 2, ... in order.
+          constexpr int UK = WASM_GEMV_UNROLL;
+          const float* hk = h;
+          const float* w0 = w;
+          for (int k = 0; k < 256; k += UK, hk += UK, w0 += 16 * UK)
+            for (int u = 0; u < UK; u++) {
+              const v128_t hb = wasm_v128_load32_splat(hk + u);
+              for (int b = 0; b < RB; b++)
+                for (int r = 0; r < 4; r++)
+                  a[b * 4 + r] = WMADD(a[b * 4 + r], wasm_v128_load(w0 + u * 16 + b * 4096 + 4 * r), hb);
             }
-          }
-          for (int r = 0; r < 8; r++) wasm_v128_store(gh + jb * 16 + 4 * r, a[r]);
+          for (int r = 0; r < RB * 4; r++) wasm_v128_store(gh + jb * 16 + 4 * r, a[r]);
         }
       }
 #elif defined(__AVX512F__)
@@ -556,6 +614,15 @@ struct SqGRU {
     has_out = out > 0;
     if (has_out) lin_out.init(ws, p + ".lin_out", gout, HID, out);
     h.assign((size_t)nl * HID, 0.f);
+  }
+  /** Uninitialised stack -> same shape as `o`, using `o`'s weights; fresh hidden state. */
+  void view(const SqGRU& o) {
+    lin_in.view(o.lin_in);
+    has_out = o.has_out;
+    if (has_out) lin_out.view(o.lin_out);
+    layers.resize(o.layers.size());
+    for (size_t l = 0; l < layers.size(); l++) layers[l].share(o.layers[l]);
+    h.assign(o.h.size(), 0.f);
   }
   /** Point all weights at `o`'s copy (factory mode); hidden state stays private. */
   void share(const SqGRU& o) {
@@ -643,18 +710,33 @@ static void pw_relu(int P, const float* in, const float* pwt, const float* b, fl
  * done. Avoids per-block thread creation, and (Linux) the helper is pinned to a
  * fixed CPU so the weights it streams (e.g. the DF decoder GRUs, ~1.5 MB) stay
  * warm in that core's L2/L3 instead of migrating between cores/CCDs.
+ *
+ * With U3_SPIN > 0 (the default under Emscripten), both sides poll an atomic
+ * copy of `busy` for up to U3_SPIN iterations before sleeping on the condition
+ * variable: in WebAssembly a futex wake (Atomics.wait/notify) costs tens of
+ * microseconds, several times per 64-hop block. Native builds keep U3_SPIN 0.
  */
+#ifndef U3_SPIN
+#if defined(__EMSCRIPTEN__)
+#define U3_SPIN 200000
+#else
+#define U3_SPIN 0
+#endif
+#endif
 struct Worker {
   std::thread th;
   std::mutex mu;
   std::condition_variable cv;
   std::function<void()> task;
   bool busy = false, quit = false;
+  std::atomic<bool> abusy{false};  // == busy, readable without the mutex (spin phase)
   void start(int cpu) {
     th = std::thread([this, cpu]() {
       pin(cpu);
       for (;;) {
         std::function<void()> f;
+        for (int i = 0; i < U3_SPIN && !abusy.load(std::memory_order_acquire); i++) {
+        }
         {
           std::unique_lock<std::mutex> l(mu);
           cv.wait(l, [&] { return quit || (busy && task); });
@@ -665,6 +747,7 @@ struct Worker {
         {
           std::lock_guard<std::mutex> l(mu);
           busy = false;
+          abusy.store(false, std::memory_order_release);
         }
         cv.notify_all();
       }
@@ -675,10 +758,13 @@ struct Worker {
       std::lock_guard<std::mutex> l(mu);
       task = std::move(f);
       busy = true;
+      abusy.store(true, std::memory_order_release);
     }
     cv.notify_all();
   }
   void wait() {
+    for (int i = 0; i < U3_SPIN && abusy.load(std::memory_order_acquire); i++) {
+    }
     std::unique_lock<std::mutex> l(mu);
     cv.wait(l, [&] { return !busy; });
   }
@@ -737,8 +823,30 @@ struct Engine {
   std::vector<float> convp_wk;  // [g][dt][32 in][5 out] K-major per (group, tap)
   int nthreads = 1;
   Worker helper;  // runs the encoder DF branch and the DF decoder when nthreads > 1
+  // The helper in use: &helper, or another engine's (use_helper_of) so two
+  // pipelined engines can share one DF-decoder thread.
+  Worker* hp = &helper;
 
-  void init(const Weights& W, int tm, float atten_db, int threads) {
+  /**
+   * Run this engine's helper tasks on `o`'s helper thread instead of its own
+   * (this engine must have been initialised with threads = 1, i.e. without
+   * its own helper). Only one of the two may use the helper at a time.
+   * Example: E1.init(W, 64, 100, 1); E1.use_helper_of(E0);
+   */
+  void use_helper_of(Engine& o) {
+    hp = &o.helper;
+    nthreads = 2;
+  }
+
+  /**
+   * Build the engine from parsed weights for blocks of up to `tm` hops.
+   * threads > 1 starts the helper thread. proto (optional): an initialised
+   * engine whose large GRU / grouped-linear weights this one uses directly
+   * instead of building its own copy (WebAssembly sessions sharing a model);
+   * proto must outlive this engine.
+   * Example: E.init(W, 64, 100.f, 1); E2.init(W, 64, 100.f, 1, &E);
+   */
+  void init(const Weights& W, int tm, float atten_db, int threads, const Engine* proto = nullptr) {
     TM = tm;
     nthreads = threads;
     if (nthreads > 1) {
@@ -792,12 +900,19 @@ struct Engine {
           const int g = oc / 5, o = oc % 5;
           convp_wk[((size_t)(g * 5 + dt) * 32 + ci) * 5 + o] = convp_w[((size_t)oc * 32 + ci) * 5 + dt];
         }
-    fc_emb.init(W, "enc.df_fc_emb", 32, 3072, 512);
-    df_skip.init(W, "df.df_skip", 16, 512, 256);
-    df_out.init(W, "df.df_out", 16, 256, 960);
-    enc_gru.init(W, "enc.emb_gru", 512, 16, 1, 512, 16);
-    erb_gru.init(W, "erb.emb_gru", 512, 16, 2, 512, 16);
-    df_gru.init(W, "df.df_gru", 512, 8, 2, 0, 0);
+    if (proto) {
+      // Big layers point at proto's weights; nothing is copied or repacked
+      // (same result as init + share_weights, without the transient copy).
+      fc_emb.view(proto->fc_emb); df_skip.view(proto->df_skip); df_out.view(proto->df_out);
+      enc_gru.view(proto->enc_gru); erb_gru.view(proto->erb_gru); df_gru.view(proto->df_gru);
+    } else {
+      fc_emb.init(W, "enc.df_fc_emb", 32, 3072, 512);
+      df_skip.init(W, "df.df_skip", 16, 512, 256);
+      df_out.init(W, "df.df_out", 16, 256, 960);
+      enc_gru.init(W, "enc.emb_gru", 512, 16, 1, 512, 16);
+      erb_gru.init(W, "erb.emb_gru", 512, 16, 2, 512, 16);
+      df_gru.init(W, "df.df_gru", 512, 8, 2, 0, 0);
+    }
     for (float v : W.get("erb_widths", NE)) widths.push_back((int)v);
     const float l = std::fabs(atten_db);
     lim = l >= 100.f ? -1.f : (l < 0.01f ? 1.f : std::pow(10.f, -l / 20.f));
@@ -876,6 +991,68 @@ struct Engine {
         const float v = cp[q * 10 + oc] + convp_b[oc];
         coefs[q * 10 + oc] += v > 0.f ? v : 0.f;
       }
+#elif defined(__wasm_simd128__)
+    {
+      // WebAssembly: the same frequency-vectorized math as the generic loop
+      // below, register-tiled. c0 is transposed to [t][c][f] with 4x4 SIMD
+      // shuffles; then per frame t, group g and 8 bins, the 5 output channels
+      // of the group live in 10 v128 accumulators across all 160 (dt, ci)
+      // taps, sharing each pair of input loads. Every output is still
+      // 0 + w*x over dt = 0..4 (outer), ci = 0..31 (inner): bit-identical.
+      const int TT = T + 4;
+      for (int tt = 0; tt < TT; tt++)
+        for (int f = 0; f < ND; f += 4)
+          for (int c = 0; c < C; c += 4) {
+            const float* s = c0buf.data() + ((size_t)tt * ND + f) * C + c;
+            const v128_t r0 = wasm_v128_load(s), r1 = wasm_v128_load(s + C);
+            const v128_t r2 = wasm_v128_load(s + 2 * C), r3 = wasm_v128_load(s + 3 * C);
+            const v128_t t0 = wasm_i32x4_shuffle(r0, r1, 0, 4, 1, 5), t1 = wasm_i32x4_shuffle(r0, r1, 2, 6, 3, 7);
+            const v128_t t2 = wasm_i32x4_shuffle(r2, r3, 0, 4, 1, 5), t3 = wasm_i32x4_shuffle(r2, r3, 2, 6, 3, 7);
+            float* d = c0T.data() + ((size_t)tt * C + c) * ND + f;
+            wasm_v128_store(d, wasm_i64x2_shuffle(t0, t2, 0, 2));
+            wasm_v128_store(d + ND, wasm_i64x2_shuffle(t0, t2, 1, 3));
+            wasm_v128_store(d + 2 * ND, wasm_i64x2_shuffle(t1, t3, 0, 2));
+            wasm_v128_store(d + 3 * ND, wasm_i64x2_shuffle(t1, t3, 1, 3));
+          }
+      alignas(16) float acc[10][ND];
+      for (int t = 0; t < T; t++) {
+        for (int g = 0; g < 2; g++)
+          for (int f = 0; f < ND; f += 8) {
+            v128_t a[5][2];
+            for (int o = 0; o < 5; o++) a[o][0] = a[o][1] = wasm_f32x4_splat(0.f);
+            for (int dt = 0; dt < 5; dt++) {
+              const float* wk = convp_wk.data() + (size_t)(g * 5 + dt) * 32 * 5;  // [ci][o]
+              const float* xb = c0T.data() + ((size_t)(t + dt) * C + g * 32) * ND + f;
+              for (int ci = 0; ci < 32; ci++) {
+                const v128_t x0 = wasm_v128_load(xb + (size_t)ci * ND), x1 = wasm_v128_load(xb + (size_t)ci * ND + 4);
+                for (int o = 0; o < 5; o++) {
+                  const v128_t w = wasm_v128_load32_splat(wk + ci * 5 + o);
+                  a[o][0] = WMADD(a[o][0], w, x0);
+                  a[o][1] = WMADD(a[o][1], w, x1);
+                }
+              }
+            }
+            for (int o = 0; o < 5; o++) {
+              wasm_v128_store(&acc[g * 5 + o][f], a[o][0]);
+              wasm_v128_store(&acc[g * 5 + o][f + 4], a[o][1]);
+            }
+          }
+        // pointwise 10x10 + bias + ReLU, added into coefs [t][f][10]
+        float* cf = coefs.data() + (size_t)t * ND * 10;
+        for (int o2 = 0; o2 < 10; o2++)
+          for (int f = 0; f < ND; f += 4) {
+            v128_t y = wasm_f32x4_splat(convp_b[o2]);
+            for (int oc = 0; oc < 10; oc++)
+              y = WMADD(y, wasm_f32x4_splat(convp_pwt[(size_t)oc * 10 + o2]), wasm_v128_load(&acc[oc][f]));
+            y = wasm_f32x4_pmax(wasm_f32x4_splat(0.f), y);  // y > 0 ? y : 0
+            float* c = cf + (size_t)f * 10 + o2;
+            c[0] += wasm_f32x4_extract_lane(y, 0);
+            c[10] += wasm_f32x4_extract_lane(y, 1);
+            c[20] += wasm_f32x4_extract_lane(y, 2);
+            c[30] += wasm_f32x4_extract_lane(y, 3);
+          }
+      }
+    }
 #else
     {
       const int TT = T + 4;
@@ -939,9 +1116,9 @@ struct Engine {
     // Encoder: ERB and DF branches are independent until the GRU input, so with
     // a helper the DF branch runs on the helper thread (own scratch tmpC).
     P.next(1);
-    if (use_helper) helper.run([this, T]() { phase_enc_df(T); });
+    if (use_helper) hp->run([this, T]() { phase_enc_df(T); });
     phase_enc_erb(T);
-    if (use_helper) helper.wait(); else phase_enc_df(T);
+    if (use_helper) hp->wait(); else phase_enc_df(T);
     phase_enc_join(T);
     P.next(2);
     enc_gru.fwd(T, cemb.data(), emb.data(), ga.data(), gb.data(), gi.data());
@@ -955,12 +1132,12 @@ struct Engine {
   void decode_block(int T, const float* spec, float* out) {
     Prof P(3);
     // Decoders: ERB (mask) and DF (coefs) only share read-only inputs.
-    if (nthreads > 1) helper.run([this, T]() { df_decoder(T); });
+    if (nthreads > 1) hp->run([this, T]() { df_decoder(T); });
     erb_gru.fwd(T, emb.data(), de.data(), ga.data(), gb.data(), gi.data());
     P.next(4);
     phase_erb_convs(T);
     P.next(5);
-    if (nthreads > 1) helper.wait(); else df_decoder(T);
+    if (nthreads > 1) hp->wait(); else df_decoder(T);
     P.next(7);
     phase_apply(T, spec, out);
   }
@@ -1023,6 +1200,29 @@ struct Engine {
       // df_conv0: grouped 3x3 (ch 0..31 <- re, 32..63 <- im), then pointwise.
       // Accumulate in a local (register-resident) array and store once; taps
       // outside [0, 96) are skipped exactly as zero padding.
+#if defined(__wasm_simd128__)
+      // WebAssembly: one 32-channel half (re -> 0..31, im -> 32..63) at a
+      // time, 8 v128 accumulators in registers; per channel the same taps in
+      // the same (dt, df) order from 0.
+      for (int t = 0; t < T; t++)
+        for (int f = 0; f < ND; f++)
+          for (int half = 0; half < 2; half++) {
+            v128_t a[8];
+            for (int v = 0; v < 8; v++) a[v] = wasm_f32x4_splat(0.f);
+            for (int dt = 0; dt < 3; dt++) {
+              const float* row = fspec.data() + (size_t)(t + dt) * 2 * ND + half * ND;
+              for (int df = 0; df < 3; df++) {
+                const int fi = f + df - 1;
+                if (fi < 0 || fi >= ND) continue;
+                const v128_t x = wasm_v128_load32_splat(row + fi);
+                const float* w = dfc0_w9.data() + (dt * 3 + df) * C + half * 32;
+                for (int v = 0; v < 8; v++) a[v] = WMADD(a[v], x, wasm_v128_load(w + 4 * v));
+              }
+            }
+            float* o = tmpC.data() + ((size_t)t * ND + f) * C + half * 32;
+            for (int v = 0; v < 8; v++) wasm_v128_store(o + 4 * v, a[v]);
+          }
+#else
       for (int t = 0; t < T; t++)
         for (int f = 0; f < ND; f++) {
           alignas(64) float acc[C];
@@ -1040,6 +1240,7 @@ struct Engine {
           }
           std::memcpy(tmpC.data() + ((size_t)t * ND + f) * C, acc, sizeof acc);
         }
+#endif
       float* c0 = c0buf.data() + (size_t)4 * ND * C;  // block frames follow 4 history frames
       P.next(17);
       pw_relu(T * ND, tmpC.data(), dfc0_pwt.data(), dfc0_b.data(), c0);
@@ -1055,6 +1256,26 @@ struct Engine {
   /** Encoder ERB branch: erb_conv0..3 -> e0..e3. */
   void phase_enc_erb(int T) {
     Prof P(20);
+#if defined(__wasm_simd128__)
+    // WebAssembly: 32 channels (8 v128 accumulators) at a time; same bias
+    // init, taps and order per channel as the loop below.
+    for (int t = 0; t < T; t++)
+      for (int f = 0; f < 32; f++)
+        for (int half = 0; half < 2; half++) {
+          v128_t a[8];
+          for (int v = 0; v < 8; v++) a[v] = wasm_v128_load(erb0_b.data() + half * 32 + 4 * v);
+          for (int dt = 0; dt < 3; dt++)
+            for (int df = 0; df < 3; df++) {
+              const int fi = f + df - 1;
+              if (fi < 0 || fi >= 32) continue;
+              const v128_t x = wasm_v128_load32_splat(&ferb[(size_t)(t + dt) * NE + fi]);
+              const float* w = erb0_w9.data() + (dt * 3 + df) * C + half * 32;
+              for (int v = 0; v < 8; v++) a[v] = WMADD(a[v], x, wasm_v128_load(w + 4 * v));
+            }
+          float* o = e0.data() + ((size_t)t * 32 + f) * C + half * 32;
+          for (int v = 0; v < 8; v++) wasm_v128_store(o + 4 * v, wasm_f32x4_pmax(wasm_f32x4_splat(0.f), a[v]));
+        }
+#else
     for (int t = 0; t < T; t++)
       for (int f = 0; f < 32; f++) {
         alignas(64) float acc[C];
@@ -1070,6 +1291,7 @@ struct Engine {
         float* o = e0.data() + ((size_t)t * 32 + f) * C;
         for (int c = 0; c < C; c++) o[c] = acc[c] > 0.f ? acc[c] : 0.f;
       }
+#endif
     dw_freq(T, 32, 16, 2, e0.data(), ec1.dw.data(), tmpA.data());
     pw_relu(T * 16, tmpA.data(), ec1.pwt.data(), ec1.b.data(), e1.data());
     dw_freq(T, 16, 8, 2, e1.data(), ec2.dw.data(), tmpA.data());
@@ -1102,6 +1324,52 @@ struct Engine {
     dwT_freq(T, 16, tmpB.data(), ct1.dw.data(), tmpA.data());
     pw_relu(T * 32, tmpA.data(), ct1.pwt.data(), ct1.b.data(), d1.data());
     pc_add((size_t)T * 32, e0.data(), p0, d1.data(), tmpB.data());
+#if defined(__wasm_simd128__)
+    {
+      // WebAssembly: conv0_out vectorized over 4 bins. Per frame, tmpB
+      // [32 f][64 c] is transposed to xT[c][1 + f] (zero columns at f = -1
+      // and 32); every lane still sums s = 0 + x[0]w[0] + x[1]w[1] + ... in
+      // channel order, then acc = b + s_0 + s_1 + s_2 over the valid taps
+      // (an out-of-range tap leaves acc unchanged via select), as below.
+      constexpr int XS = 36;
+      alignas(16) float xT[C][XS];
+      for (int c = 0; c < C; c++) xT[c][0] = xT[c][33] = 0.f;
+      alignas(16) float accs[32];
+      for (int t = 0; t < T; t++) {
+        const float* blk = tmpB.data() + (size_t)t * 32 * C;
+        for (int f = 0; f < 32; f += 4)
+          for (int c = 0; c < C; c += 4) {
+            const float* s = blk + (size_t)f * C + c;
+            const v128_t r0 = wasm_v128_load(s), r1 = wasm_v128_load(s + C);
+            const v128_t r2 = wasm_v128_load(s + 2 * C), r3 = wasm_v128_load(s + 3 * C);
+            const v128_t t0 = wasm_i32x4_shuffle(r0, r1, 0, 4, 1, 5), t1 = wasm_i32x4_shuffle(r0, r1, 2, 6, 3, 7);
+            const v128_t t2 = wasm_i32x4_shuffle(r2, r3, 0, 4, 1, 5), t3 = wasm_i32x4_shuffle(r2, r3, 2, 6, 3, 7);
+            wasm_v128_store(&xT[c][1 + f], wasm_i64x2_shuffle(t0, t2, 0, 2));
+            wasm_v128_store(&xT[c + 1][1 + f], wasm_i64x2_shuffle(t0, t2, 1, 3));
+            wasm_v128_store(&xT[c + 2][1 + f], wasm_i64x2_shuffle(t1, t3, 0, 2));
+            wasm_v128_store(&xT[c + 3][1 + f], wasm_i64x2_shuffle(t1, t3, 1, 3));
+          }
+        for (int f = 0; f < 32; f += 4) {
+          v128_t s0 = wasm_f32x4_splat(0.f), s1 = s0, s2 = s0;
+          for (int c = 0; c < C; c++) {
+            // tap k reads input bin f + k - 1 = xT column f + k
+            s0 = WMADD(s0, wasm_v128_load(&xT[c][f]), wasm_v128_load32_splat(&out0_w[c]));
+            s1 = WMADD(s1, wasm_v128_load(&xT[c][f + 1]), wasm_v128_load32_splat(&out0_w[C + c]));
+            s2 = WMADD(s2, wasm_v128_load(&xT[c][f + 2]), wasm_v128_load32_splat(&out0_w[2 * C + c]));
+          }
+          v128_t acc = wasm_f32x4_splat(out0_b[0]);
+          // tap 0 is out of range only for bin 0, tap 2 only for bin 31
+          const v128_t v0 = f == 0 ? wasm_i32x4_make(0, -1, -1, -1) : wasm_i32x4_splat(-1);
+          const v128_t v2 = f == 28 ? wasm_i32x4_make(-1, -1, -1, 0) : wasm_i32x4_splat(-1);
+          acc = wasm_v128_bitselect(wasm_f32x4_add(acc, s0), acc, v0);
+          acc = wasm_f32x4_add(acc, s1);
+          acc = wasm_v128_bitselect(wasm_f32x4_add(acc, s2), acc, v2);
+          wasm_v128_store(&accs[f], acc);
+        }
+        for (int f = 0; f < 32; f++) mask[(size_t)t * NE + f] = fsigmoid(accs[f]);
+      }
+    }
+#else
     for (int t = 0; t < T; t++)
       for (int f = 0; f < 32; f++) {
         float acc = out0_b[0];
@@ -1116,6 +1384,7 @@ struct Engine {
         }
         mask[(size_t)t * NE + f] = fsigmoid(acc);
       }
+#endif
   }
 
   /** Mask + deep filter on noisy frames (xbuf rows 0..3 = history) -> out. */
@@ -1180,6 +1449,48 @@ struct Stft {
     for (int i = 0; i < FFT; i++) buf[i] *= win[i];
     for (int i = 0; i < HOP; i++) { out[i] = buf[i] + smem[i]; smem[i] = buf[HOP + i]; }
   }
+#if defined(__wasm_simd128__)
+  // Four frames per FFT call: pocketfft's real FFT is templated on the element
+  // type, so a 4-float vector runs the identical FFTPACK operation sequence on
+  // four frames at once (one lane per frame). WebAssembly has no FMA, so each
+  // lane is bit-identical to analysis()/synthesis() on that frame.
+  typedef float v4f __attribute__((vector_size(16)));
+  std::vector<v4f> buf4 = std::vector<v4f>(FFT);
+  /** analysis() of 4 consecutive hops in[0..4*HOP) -> 4 frames in spec. */
+  void analysis4(const float* in, float* spec) {
+    for (int j = 0; j < 4; j++) {
+      const float* prev = j == 0 ? amem.data() : in + (size_t)(j - 1) * HOP;
+      const float* cur = in + (size_t)j * HOP;
+      for (int i = 0; i < HOP; i++) { buf4[i][j] = prev[i] * win[i]; buf4[HOP + i][j] = cur[i] * win[HOP + i]; }
+    }
+    std::memcpy(amem.data(), in + 3 * HOP, sizeof(float) * HOP);
+    plan.exec(buf4.data(), 1.f, true);
+    for (int j = 0; j < 4; j++) {
+      float* s = spec + (size_t)j * NF * 2;
+      s[0] = buf4[0][j] * wnorm; s[1] = 0.f;
+      for (int k = 1; k < NF - 1; k++) { s[2 * k] = buf4[2 * k - 1][j] * wnorm; s[2 * k + 1] = buf4[2 * k][j] * wnorm; }
+      s[2 * (NF - 1)] = buf4[FFT - 1][j] * wnorm; s[2 * (NF - 1) + 1] = 0.f;
+    }
+  }
+  /** synthesis() of 4 consecutive frames -> 4 hops in out[0..4*HOP). */
+  void synthesis4(const float* spec, float* out) {
+    for (int j = 0; j < 4; j++) {
+      const float* s = spec + (size_t)j * NF * 2;
+      buf4[0][j] = s[0];
+      for (int k = 1; k < NF - 1; k++) { buf4[2 * k - 1][j] = s[2 * k]; buf4[2 * k][j] = s[2 * k + 1]; }
+      buf4[FFT - 1][j] = s[2 * (NF - 1)];
+    }
+    plan.exec(buf4.data(), 1.f, false);
+    for (int j = 0; j < 4; j++) {
+      float* o = out + (size_t)j * HOP;
+      for (int i = 0; i < HOP; i++) {
+        const float a = buf4[i][j] * win[i];
+        o[i] = a + smem[i];
+        smem[i] = buf4[HOP + i][j] * win[HOP + i];
+      }
+    }
+  }
+#endif
 };
 
 struct StreamStats {

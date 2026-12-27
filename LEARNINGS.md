@@ -170,7 +170,9 @@ to back under the same conditions.
   16 xmm registers on x86-64 and keeps a scratch register, so the native 8x32
   tile (64 accumulators) and 12-accumulator tiles spilled. Explicit SIMD128
   tiles with 8-9 accumulators were fastest; 2 rows x 16 columns won (45x vs 37x
-  for 6x8 and 30x for the auto-vectorized native tile).
+  for 6x8 and 30x for the auto-vectorized native tile). (These comparisons
+  predate the allocation-alignment fix below, which moved results by up to
+  10% between builds; a re-check after the fix confirmed 2x16.)
 - **Packed vertical GEMV for the GRU in WASM too.** Using the AVX-512 path's
   `[48][256][16]` weight layout with 2 row-blocks (8 `v128` accumulators) per
   pass removed the horizontal reductions of the portable kernel. It also puts
@@ -179,10 +181,10 @@ to back under the same conditions.
   value plus the products in `k` order, so tile shape and vector width only
   change speed. WASM has no FMA: `-ffp-contract=fast` and `off` produced
   identical output, and the result does not depend on the browser or CPU.
-- **Relaxed SIMD is not exact.** `f32x4.relaxed_madd` was about 5% faster
-  (51.7x vs 49.5x), but it may or may not fuse depending on the CPU, so the
-  same file could give different results on different machines. It is not
-  shipped.
+- **Relaxed SIMD is not exact.** `f32x4.relaxed_madd` may or may not fuse
+  depending on the CPU, so the same file could give different results on
+  different machines. In v0.2.0 it was not shipped; v0.3.0 ships it as an
+  opt-in build (see below).
 - **Threads map well.** The engine's `std::thread`/mutex/condvar helpers run
   unchanged on Emscripten pthreads (`PTHREAD_POOL_SIZE=3`). The `--threads 3`
   two-state pipeline was reimplemented for push-based input (block `b+1`
@@ -212,6 +214,109 @@ to back under the same conditions.
   COOP/COEP headers, which static hosts such as GitHub Pages cannot set. The
   API falls back to the single-threaded module when isolation is missing.
 
+## WebAssembly v0.3.0: profiling and optimisation
+
+Measured on the same Ryzen 9950X, now idle, in Node.js 24: single-file runs
+pinned to `taskset -c 2-5` (one CCD), on a 191 s speech clip. A/B comparisons
+alternate the two builds run by run (median of 5), because the host drifted
+by up to 10% over minutes. Every change below except relaxed SIMD keeps the
+WASM output **byte-identical to v0.2.0's WASM build**. Native output did not
+change: the new code is behind `__wasm_simd128__` / `__EMSCRIPTEN__`, and native
+builds were checked byte for byte against v0.2.0.
+
+**Where WASM loses** (1 thread, `wasm/bench/profile.mjs` vs native
+`UNDEAFEN3_PROF=1`, before the work below): everything GEMM-shaped was 2.4-2.9x
+slower than native AVX-512, the GRU recurrence 1.5x, STFT 1.7x. The reason is
+visible in V8's machine code (`node --print-wasm-code`): V8 does not fold
+loads into arithmetic, and SIMD128 has no FMA, so every 4-wide multiply-add is
+three uops (load, `vmulps`, `vaddps`). Zen 5 has two FP multiply and two FP add
+pipes, so the arithmetic peak is 8 MACs/cycle at 128 bits (AVX-512 FMA: 32);
+the pointwise-conv GEMM already ran at about 92% of that peak and the GRU input
+projection at 77%.
+
+What helped (1-thread time on the 191 s clip; v0.2.0: 2.26 s, 84.7x):
+
+- **Pack the GRU input-projection weights into 16-column strips** (`[48][256][16]`
+  instead of the K-major `[256][768]`). The 3 KB row stride put all 256 rows of
+  a strip into 4 of the 64 L1 sets, so every tile pass reloaded them from L2.
+  562 -> 451 ms (33 -> 41 GMAC/s, 92% of the mul+add peak).
+- **`df_convp` register-tiled**: c0 transposed with 4x4 SIMD shuffles, then
+  per frame, group and 8 bins the group's 5 output channels stay in 10 `v128`
+  accumulators across the 160 taps (the generic loop kept 96-bin accumulator
+  arrays in memory). 205 -> 95 ms.
+- **GRU GEMV k-loop unrolled 4x**: per-k integer address uops fell, 668 ->
+  618 ms. 2x or 8x was worse.
+- **Batched STFT**: pocketfft's real FFT is templated on the element type, so
+  a 4-float vector type runs the identical FFTPACK sequence on 4 frames at
+  once (bit-identical per lane because WASM has no FMA). 67 -> 42 ms.
+- **Mask output conv vectorized across bins** (a 64-term sequential scalar
+  dot product per output was latency-bound; now 4 bins per vector with the
+  same per-lane order) and the two 3x3 convs with 8 accumulators instead of a
+  16-vector array that spilled: erb decoder 166 -> 139 ms, df_conv0 3x3 50 ->
+  38 ms.
+- **64-byte aligned allocations.** Emscripten's `malloc` only guarantees 8-byte
+  alignment, so `std::vector<float>` weights and scratch sat at 8 mod 16
+  depending on allocation history, and a quarter of their `v128` loads split a
+  cache line. The same source ran at 93x or 102x depending on where the GRU
+  weights landed (recurrence 796 vs 617 ms). A global `operator new` with
+  `aligned_alloc(64)` in the WASM wrapper fixed it for every allocator
+  (dlmalloc, emmalloc and mimalloc then all ran at 102x).
+- **Threads**: brief spinning before sleeping on the condition variable in the
+  helper/stage handoff (an Atomics.wait/notify wake costs tens of
+  microseconds, several times per block): +3.5% at 3 threads, +2% at 2. One
+  shared DF-decoder thread for both pipelined engines instead of one per
+  engine: neutral to +1.5%, and one pthread fewer.
+
+Result: 1 thread 84.7x -> 102x, 2 threads 104x -> 127x, 3 threads 198x -> about
+240x in Node (Chromium is the same within noise).
+
+What did not help:
+
+- **Explicit SIMD for the activations** (sigmoid/tanh/exp, GRU gates): clang
+  already auto-vectorized those loops with the same operations; no change.
+- **Unrolling the GEMM tile's k loop** (2x or 4x) or making the weight stride
+  a compile-time constant: V8 spilled the unrolled tiles, 25-75% slower; the
+  constant stride alone changed nothing.
+- **Other tile shapes after the alignment fix**: GEMM 1x16 (-20%) and 3x16
+  (-29%, spills); GEMV 3 row-blocks or 8x unroll: -1%.
+- **Rewriting the depthwise frequency convs** with per-channel-vector taps in
+  registers: no change (they are small).
+- **Build flags**: `-O2` (-1%), `-flto` (0%, one translation unit anyway),
+  mimalloc/emmalloc once allocations are aligned (0%), fixed memory without
+  `ALLOW_MEMORY_GROWTH` (0% single and threaded: growth only slows JS heap
+  views, which the glue touches once per push). Zero-copy heap views for
+  push/pull were not added: all JS glue (copies, int16 conversion) is 0.4% of
+  the time.
+- **A 4th pipeline thread**: lending the encoder stage the idle helper of the
+  engine it encodes (so up to 4 threads work) was 3% slower. The pipeline is
+  already balanced (each of the 3 threads is busy about 0.73 s of a 0.79 s
+  run); what it loses is contention: kernels run 8% slower with 3 busy cores
+  even as independent processes, and about 25% slower inside the pipeline.
+- **Relaxed SIMD on Zen 5**: `f32x4.relaxed_madd` (FMA) was 6% *slower* in V8:
+  Zen 5 executes separate multiplies and adds on four pipes, but FMA only on
+  two, and FMA has the longer latency. On an Apple M4 Max in Node it is 19-22%
+  *faster* (1 thread 79x -> 94x, 3 threads 194x -> 237x), so it ships as an
+  opt-in build (`simd: 'relaxed'`) with feature detection and fallback. Its
+  output was identical on the Ryzen and the M4 (both fuse) and has the same
+  parity with native as the standard build (corr 0.99999998).
+
+Multi-file throughput (factory-like):
+
+- One Web Worker / Node worker per file, each with its own instance, compiled
+  module shared: 8 files on one CCD 559x (v0.2.0) -> about 650x.
+- **A pool** (`createUndeafen3Pool`): one pthreads instance, one copy of the
+  weights, one runner thread per file, driven from a single JS thread with
+  `pushAsync`/`collect` and a non-blocking `busy()` so no file waits for the
+  slowest. The first version waited for all engines after every chunk (5%
+  lost) and copied the big weights into every session before sharing them,
+  which fragmented the heap (287 MB for 8 sessions; now 166 MB).
+- **Sharing weights is not free inside one CCD.** At 8 files on 8 cores of one
+  CCD the pool was about 7% slower than private weight copies (613x vs 660x,
+  same pool code with sharing disabled), while at 16 files on both CCDs it was
+  12-20% faster (940x vs 790-850x): 16 private copies (about 140 MB) overflow
+  both L3s and the shared copy fits. The pool shares (it also saves about
+  8.5 MB per file); separate workers remain a good choice up to one CCD.
+
 ## Ideas not tried yet
 
 - Metal offload of block-batched encoder GEMMs, one block ahead, with a parity
@@ -225,6 +330,10 @@ to back under the same conditions.
   code size for slightly lower startup overhead.
 - Use the packed vertical GRU GEMV on AVX2 (`x86-64-v3`) builds; on WASM the
   same layout beat the horizontal-reduction kernel.
-- WebAssembly: a streaming decoder in the demo for very long files, a
-  `coi-serviceworker` style shim so static hosts can offer threads, and
-  testing on Firefox and Safari.
+- WebAssembly: streaming decoders for compressed formats in the demo (WAV is
+  streamed since v0.3.0; MP3/AAC/Opus still go through `decodeAudioData` in one
+  piece), a `coi-serviceworker` style shim so static hosts can offer threads,
+  and testing on Firefox and Safari.
+- WebAssembly: split the block GEMMs by rows across the 2-thread mode's two
+  threads (rows are independent, so the result would not change) to balance
+  `--threads 2`, which only reaches 1.25x of one thread.

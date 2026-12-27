@@ -10,7 +10,12 @@
 #   2. WASM --threads 1/2/3 (pthreads build) are byte-identical;
 #   3. streaming in odd-sized chunks, --block 17 and Float32 input are
 #      byte-identical to one process() call;
-#   4. --atten-db 12 correlates >= 0.99999 with native --atten-db 12.
+#   4. --atten-db 12 correlates >= 0.99999 with native --atten-db 12;
+#   5. a pool of 3 engines sharing one weight copy (createUndeafen3Pool) and
+#      3 parallel workers give byte-identical outputs to one engine;
+#   6. the opt-in relaxed-SIMD build (if this Node supports relaxed SIMD) has
+#      the same length and corr >= 0.99999 vs native;
+#   7. the streaming WAV reader and resampler (tests/wasm-audio.mjs).
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,4 +77,31 @@ node "$CMP" --identical "$TMP/w1.s16" "$TMP/wb.s16" >/dev/null || fail "--block 
 node "$RUN" "$TMP/in.s16" "$TMP/wf.s16" "$WEIGHTS" --float 2>/dev/null
 node "$CMP" --identical "$TMP/w1.s16" "$TMP/wf.s16" >/dev/null || fail "Float32 input differs"
 pass "streaming chunks, --block 17 and Float32 input byte-identical"
+
+MULTI="$repo_dir/wasm/bench/multi.mjs"
+if [ -f "$repo_dir/wasm/dist/undeafen3-mt.wasm" ]; then
+  node "$MULTI" "$TMP/in.s16" "$WEIGHTS" --files 3 --mode pool --out "$TMP/wp.s16" >/dev/null || fail "pool outputs differ"
+  node "$CMP" --identical "$TMP/w1.s16" "$TMP/wp.s16" >/dev/null || fail "pool output differs from one engine"
+  node "$MULTI" "$TMP/in.s16" "$WEIGHTS" --files 3 --out "$TMP/wm.s16" >/dev/null || fail "parallel worker outputs differ"
+  node "$CMP" --identical "$TMP/w1.s16" "$TMP/wm.s16" >/dev/null || fail "parallel worker output differs from one engine"
+  pass "pool (shared weights) and parallel workers byte-identical to one engine"
+fi
+
+if [ -f "$repo_dir/wasm/dist/undeafen3-relaxed.wasm" ] && \
+   node -e "import('$repo_dir/wasm/lib/undeafen3.mjs').then((m) => process.exit(m.relaxedSimdSupported() ? 0 : 1))"; then
+  node "$RUN" "$TMP/in.s16" "$TMP/wr.s16" "$WEIGHTS" --simd relaxed 2>/dev/null
+  if [ -x "$BIN" ]; then
+    node "$CMP" "$TMP/n1.s16" "$TMP/wr.s16" || fail "relaxed-SIMD build vs native"
+    pass "relaxed-SIMD build matches native --threads 1 (corr >= 0.99999, same length)"
+  fi
+  for t in 2 3; do
+    node "$RUN" "$TMP/in.s16" "$TMP/wr$t.s16" "$WEIGHTS" --simd relaxed --threads "$t" 2>/dev/null
+    node "$CMP" --identical "$TMP/wr.s16" "$TMP/wr$t.s16" >/dev/null || fail "relaxed --threads $t differs"
+  done
+  pass "relaxed-SIMD --threads 1/2/3 byte-identical"
+else
+  echo "skip: relaxed-SIMD build or runtime support missing"
+fi
+
+node "$script_dir/wasm-audio.mjs" || fail "audio helpers"
 echo "all wasm tests passed"
